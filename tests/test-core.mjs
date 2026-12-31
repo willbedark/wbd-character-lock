@@ -140,28 +140,10 @@ ok('lockOnly 去掉 stub 标记', () => {
 console.log('\n[5] 密码强度策略');
 const { checkPassword, generatePassword, PWD_MIN_LEN } = core;
 ok('PWD_MIN_LEN = 10', () => assert.equal(PWD_MIN_LEN, 10));
-ok('合格：Abcdef123!（10 位四类齐）', () => assert.equal(checkPassword('Abcdef123!').ok, true));
-ok('缺大写 → 拒绝', () => {
-    const s = checkPassword('abcdef123!');
-    assert.equal(s.ok, false);
-    assert.deepEqual(s.missing, ['大写字母 A-Z']);
-});
-ok('缺小写 → 拒绝', () => {
-    const s = checkPassword('ABCDEFG123!');
-    assert.equal(s.ok, false);
-    assert.deepEqual(s.missing, ['小写字母 a-z']);
-});
-ok('缺数字 → 拒绝', () => {
-    const s = checkPassword('Abcdefghij!');
-    assert.equal(s.ok, false);
-    assert.deepEqual(s.missing, ['数字 0-9']);
-});
-ok('缺符号 → 拒绝', () => {
-    const s = checkPassword('Abcdef1234');
-    assert.equal(s.ok, false);
-    assert.deepEqual(s.missing, ['符号 !@#$%^&*']);
-});
-ok('9 位（四类齐）→ 拒绝', () => {
+ok('合格：Abcdef123!（10 位）', () => assert.equal(checkPassword('Abcdef123!').ok, true));
+ok('合格：10 位纯小写+数字（不再强制四类）', () => assert.equal(checkPassword('abcdef1234').ok, true));
+ok('合格：9 个允许的特殊符号都能用', () => assert.equal(checkPassword('Abc123!@#$%&*-_').ok, true));
+ok('9 位 → 拒绝（tooShort）', () => {
     const s = checkPassword('Abcdef12!');
     assert.equal(s.len, 9);
     assert.equal(s.tooShort, true);
@@ -172,6 +154,28 @@ ok('带空格 → 拒绝', () => {
     assert.equal(s.hasSpace, true);
     assert.equal(s.ok, false);
 });
+ok('中文 → 拒绝（illegal）', () => {
+    const s = checkPassword('密码abc123456');
+    assert.equal(s.ok, false);
+    assert.equal(s.illegal, true);
+});
+ok('俄文 → 拒绝（illegal）', () => {
+    const s = checkPassword('Пароль123456');
+    assert.equal(s.ok, false);
+    assert.equal(s.illegal, true);
+});
+ok('日文 → 拒绝（illegal）', () => {
+    const s = checkPassword('パスワード12345');
+    assert.equal(s.ok, false);
+    assert.equal(s.illegal, true);
+});
+ok('不允许的特殊符号 ^ = + ? → 拒绝', () => {
+    for (const ch of ['^', '=', '+', '?', '/', '~', '.']) {
+        const s = checkPassword('Abcdef123' + ch);
+        assert.equal(s.ok, false, `应拒绝 ${ch}`);
+        assert.equal(s.illegal, true, `${ch} 应判 illegal`);
+    }
+});
 ok('随机生成 300 个：全部合格、长度对、互不相同', () => {
     const set = new Set();
     for (let i = 0; i < 300; i++) {
@@ -181,6 +185,10 @@ ok('随机生成 300 个：全部合格、长度对、互不相同', () => {
         set.add(p);
     }
     assert.equal(set.size, 300);
+});
+ok('generatePassword 只产出允许字符集内的字符', () => {
+    const re = /^[A-Za-z0-9!@#$%&*\-_]+$/;
+    for (let i = 0; i < 200; i++) assert.equal(re.test(generatePassword(20)), true);
 });
 ok('generatePassword 太短会被拉到 10 位', () => assert.equal(generatePassword(4).length, 10));
 

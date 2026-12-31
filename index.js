@@ -23,6 +23,8 @@ import {
     CARD_MSG,
     CARD_MSG_INSTALLED,
     PWD_MIN_LEN,
+    PWD_RULE_TEXT,
+    PWD_ALLOWED_SYMBOLS,
     checkPassword,
     generatePassword,
     encryptText,
@@ -96,9 +98,9 @@ async function withBusy(text, fn) {
 
 /** 把 checkPassword 的结果说成人话 */
 function policyMessage(st) {
-    if (st.tooShort) return `密码至少 ${PWD_MIN_LEN} 位，现在只有 ${st.len} 位`;
-    if (st.hasSpace) return '密码里不要有空格';
-    if (st.missing.length) return `还缺：${st.missing.join('、')}`;
+    if (st.tooShort) return `密码必须 ≥ ${PWD_MIN_LEN} 位（现在只有 ${st.len} 位）`;
+    if (st.hasSpace) return '密码不能包含空格';
+    if (st.illegal) return `密码里有不支持的字符：${st.badChars.join(' ')}　只允许英文字母大小写、数字、特殊符号 ${PWD_ALLOWED_SYMBOLS}`;
     return '';
 }
 
@@ -110,8 +112,28 @@ function policyMessage(st) {
 let modalOpen = false;
 
 /**
+ * 把弹窗硬钉进视口正中。
+ * 酒馆 / 皮肤有时会给祖先加 transform 或缩放，那样 position:fixed 的 inset:0
+ * 就按祖先盒子算，弹窗“飞出界外”。这里量出真实 rect 再反算补偿，一次搞定。
+ */
+function pinDialogCenter(wrap) {
+    wrap.style.transform = '';
+    wrap.style.transformOrigin = '0 0';
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const r = wrap.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const sx = r.width / vw;
+    const sy = r.height / vh;
+    const dx = -r.left / (sx || 1);
+    const dy = -r.top / (sy || 1);
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return;
+    wrap.style.transform = `translate(${dx}px, ${dy}px) scale(${1 / (sx || 1)}, ${1 / (sy || 1)})`;
+}
+
+/**
  * @param {{title:string, desc:string, confirmText:string, withConfirm?:boolean, showDelete?:boolean, policy?:boolean}} opts
- *        policy=true 时启用导出密码强度校验（长度 + 四类字符），不达标不许提交
+ *        policy=true 时启用导出密码强度校验（≥ PWD_MIN_LEN 位 + 限定字符集），不达标不许提交
  * @returns {Promise<{password:string}|'delete'|null>}
  */
 function openPasswordModal(opts) {
@@ -125,10 +147,9 @@ function openPasswordModal(opts) {
             <div class="wbd-lock-dialog" role="dialog" aria-modal="true">
                 <div class="wbd-lock-title">${opts.title}</div>
                 <div class="wbd-lock-desc">${desc}</div>
-                <input class="wbd-lock-input" type="password" autocomplete="new-password" placeholder="${policy ? `密码（至少 ${PWD_MIN_LEN} 位）` : '密码'}" />
-                ${policy ? '<div class="wbd-lock-prow"><button class="wbd-lock-btn wbd-lock-gen" data-act="gen" type="button">🎲 随机生成 12 位密码</button></div>' : ''}
-                ${opts.withConfirm ? '<input class="wbd-lock-input wbd-lock-input2" type="password" autocomplete="new-password" placeholder="再输一次密码" />' : ''}
-                ${policy ? '<div class="wbd-lock-policy"></div>' : ''}
+                <input class="wbd-lock-input" type="text" autocomplete="new-password" spellcheck="false" placeholder="${policy ? '输入密码' : '密码'}" />
+                ${opts.withConfirm ? '<input class="wbd-lock-input wbd-lock-input2" type="text" autocomplete="new-password" spellcheck="false" placeholder="再输一次密码" />' : ''}
+                ${policy ? `<div class="wbd-lock-rule">${PWD_RULE_TEXT}</div>` : ''}
                 <div class="wbd-lock-error"></div>
                 <div class="wbd-lock-actions">
                     ${opts.showDelete ? '<button class="wbd-lock-btn wbd-lock-danger" data-act="delete">删除这张卡</button>' : ''}
@@ -137,26 +158,25 @@ function openPasswordModal(opts) {
                 </div>
             </div>`;
         document.body.appendChild(wrap);
+        pinDialogCenter(wrap);
 
         const inp = wrap.querySelector('.wbd-lock-input');
         const inp2 = wrap.querySelector('.wbd-lock-input2');
         const err = wrap.querySelector('.wbd-lock-error');
-        const policyBox = wrap.querySelector('.wbd-lock-policy');
+        const ruleEl = wrap.querySelector('.wbd-lock-rule');
 
-        const paintPolicy = () => {
-            if (!policyBox) return;
+        const onResize = () => pinDialogCenter(wrap);
+        window.addEventListener('resize', onResize);
+
+        const paintRule = () => {
+            if (!ruleEl) return;
             const st = checkPassword(inp.value);
-            const rows = [
-                `<div class="wbd-lock-prule ${st.tooShort ? 'bad' : 'ok'}">${st.tooShort ? '○' : '●'} 长度 ≥ ${PWD_MIN_LEN} 位（当前 ${st.len}）</div>`,
-                ...st.classes.map((c) => `<div class="wbd-lock-prule ${c.ok ? 'ok' : 'bad'}">${c.ok ? '●' : '○'} ${c.label}</div>`),
-                st.hasSpace ? '<div class="wbd-lock-prule bad">○ 不要带空格</div>' : '',
-            ];
-            policyBox.innerHTML = rows.join('');
-            policyBox.classList.toggle('wbd-lock-policy-ok', st.ok);
+            ruleEl.classList.toggle('wbd-lock-rule-bad', !!inp.value && !st.ok);
         };
 
         const close = (val) => {
             wrap.remove();
+            window.removeEventListener('resize', onResize);
             modalOpen = document.querySelector('.wbd-lock-mask') !== null;
             document.removeEventListener('keydown', onKey, true);
             resolve(val);
@@ -168,14 +188,15 @@ function openPasswordModal(opts) {
                 err.textContent = '密码不能为空';
                 return;
             }
+            if (policy) {
+                const st = checkPassword(pwd);
+                if (!st.ok) {
+                    err.textContent = policyMessage(st);
+                    return;
+                }
+            }
             if (opts.withConfirm) {
-                if (policy) {
-                    const st = checkPassword(pwd);
-                    if (!st.ok) {
-                        err.textContent = policyMessage(st);
-                        return;
-                    }
-                } else if (pwd.length < 4) {
+                if (!policy && pwd.length < 4) {
                     err.textContent = '密码至少 4 位';
                     return;
                 }
@@ -183,33 +204,8 @@ function openPasswordModal(opts) {
                     err.textContent = '两次输入的密码不一致';
                     return;
                 }
-            } else if (policy) {
-                const st = checkPassword(pwd);
-                if (!st.ok) {
-                    err.textContent = policyMessage(st);
-                    return;
-                }
             }
             close({ password: pwd });
-        };
-
-        /** 随机生成：直接填满两个框，并切成明文让用户能抄 */
-        const doGenerate = () => {
-            const gen = generatePassword(12);
-            inp.value = gen;
-            inp.type = 'text';
-            if (inp2) {
-                inp2.value = gen;
-                inp2.type = 'text';
-            }
-            if (policyBox) paintPolicy();
-            err.textContent = '';
-            const hint = wrap.querySelector('.wbd-lock-gen-hint');
-            if (hint) hint.remove();
-            const h = document.createElement('div');
-            h.className = 'wbd-lock-gen-hint';
-            h.textContent = '已生成并填入，先抄到记事本 / 密码管理器——密码丢了这张卡就再也解不开。';
-            wrap.querySelector('.wbd-lock-prow').after(h);
         };
 
         const onKey = (e) => {
@@ -229,13 +225,13 @@ function openPasswordModal(opts) {
             const act = btn.dataset.act;
             if (act === 'cancel') return close(null);
             if (act === 'delete') return close('delete');
-            if (act === 'gen') return doGenerate();
             if (act === 'ok') return submit();
         });
 
         wrap.querySelectorAll('input').forEach((el) => {
             el.addEventListener('input', () => {
-                if (policy) paintPolicy();
+                err.textContent = '';
+                if (policy) paintRule();
             });
             el.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
@@ -245,8 +241,10 @@ function openPasswordModal(opts) {
             });
         });
 
-        if (policy) paintPolicy();
-        setTimeout(() => inp?.focus(), 30);
+        setTimeout(() => {
+            pinDialogCenter(wrap);
+            inp?.focus();
+        }, 30);
     });
 }
 
@@ -309,7 +307,7 @@ async function exportMaskedPng() {
 
     const res = await openPasswordModal({
         title: '🔒 遮罩导出角色卡',
-        desc: `给「${ch.name}」设置一个密码。\n别人拿到这张卡：导入不用密码、聊天不用密码，但想查看/编辑设定、世界书、正则，所有创作字段都会被磨砂罩挡住，只有输对密码才能揭开。\n密码至少 ${PWD_MIN_LEN} 位，且必须同时含大写字母、小写字母、数字、符号。`,
+        desc: `给「${ch.name}」设置一个密码。\n别人拿到这张卡：导入不用密码、聊天不用密码，但想查看/编辑设定、世界书、正则，所有创作字段都会被磨砂罩挡住，只有输对密码才能揭开。`,
         confirmText: '遮罩导出',
         withConfirm: true,
         policy: true,
@@ -421,7 +419,7 @@ async function exportEncryptedPng() {
 
     const res = await openPasswordModal({
         title: '🔒 加密导出角色卡',
-        desc: `给「${ch.name}」设置一个密码。\n别人导入这张卡时必须安装插件并输入密码，才能拿到完整设定；没装插件只会看到一句提示。\n密码至少 ${PWD_MIN_LEN} 位，且必须同时含大写字母、小写字母、数字、符号——太弱的密码挡不住暴力破解，等于白加密。`,
+        desc: `给「${ch.name}」设置一个密码。\n别人导入这张卡时必须安装插件并输入密码，才能拿到完整设定；没装插件只会看到一句提示。`,
         confirmText: '加密导出',
         withConfirm: true,
         policy: true,
@@ -1367,7 +1365,7 @@ function bindExportPopupPlacement() {
 /* ------------------------------------------------------------------ */
 
 const EXT_NAME = 'WBD 角色卡加密插件';
-const EXT_VERSION = '1.4.2';
+const EXT_VERSION = '1.4.3';
 
 /** 让这条横条紧贴在「WBD 工作台」那条后面（工作台可能比我们晚挂载，所以反复摆位） */
 function placeSettingsPanel() {

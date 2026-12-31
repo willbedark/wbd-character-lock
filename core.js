@@ -22,37 +22,46 @@ export const EXPORT_BLOCKED_MSG = '此卡为加密卡，无法导出';
 
 export const PWD_MIN_LEN = 10;
 
-const PWD_CLASSES = [
-    { key: 'lower', label: '小写字母 a-z', test: (s) => /[a-z]/.test(s) },
-    { key: 'upper', label: '大写字母 A-Z', test: (s) => /[A-Z]/.test(s) },
-    { key: 'digit', label: '数字 0-9', test: (s) => /[0-9]/.test(s) },
-    { key: 'symbol', label: '符号 !@#$%^&*', test: (s) => /[^A-Za-z0-9\s]/.test(s) },
-];
+/** 密码允许的字符集：英文字母大小写 + 数字 + 9 个特殊符号，其余一律不许 */
+export const PWD_ALLOWED_SYMBOLS = '!@#$%&*-_';
+const PWD_ALLOWED_CHAR_RE = /^[A-Za-z0-9!@#$%&*\-_]$/;
+
+/** 界面/提示上统一用这一句说明密码规则 */
+export const PWD_RULE_TEXT = `密码必须 ≥ ${PWD_MIN_LEN} 位，支持英文字母大小写、数字、特殊符号：${PWD_ALLOWED_SYMBOLS}`;
 
 /**
- * 密码是否够硬：长度 ≥ PWD_MIN_LEN，且大写/小写/数字/符号四类全含，不许带空格。
+ * 密码是否合规：长度 ≥ PWD_MIN_LEN；只允许 A-Z a-z 0-9 与 !@#$%&*-_。
+ * 空格、中文/日文/俄文等非 ASCII 字符、以及上面 9 个以外的特殊符号一律拒绝。
  * 只有导出时用这个把关；解密永远接受任意密码（否则旧卡就打不开了）。
  */
 export function checkPassword(pw) {
     const s = String(pw ?? '');
     const tooShort = s.length < PWD_MIN_LEN;
     const hasSpace = /\s/.test(s);
-    const classes = PWD_CLASSES.map((c) => ({ key: c.key, label: c.label, ok: c.test(s) }));
-    const missing = classes.filter((c) => !c.ok).map((c) => c.label);
+    const bad = [];
+    const seen = new Set();
+    for (const ch of s) {
+        if (PWD_ALLOWED_CHAR_RE.test(ch)) continue;
+        if (seen.has(ch)) continue;
+        seen.add(ch);
+        bad.push(ch);
+    }
     return {
-        ok: !tooShort && !hasSpace && missing.length === 0,
+        ok: !tooShort && !hasSpace && bad.length === 0,
         len: s.length,
         tooShort,
         hasSpace,
-        classes,
-        missing,
+        illegal: bad.length > 0,
+        badChars: bad.slice(0, 6),
+        classes: [],
+        missing: [],
     };
 }
 
 const P_LOWER = 'abcdefghijkmnpqrstuvwxyz'; // 去掉 l/o，免得跟 1/0 看混
 const P_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // 去掉 I/O
 const P_DIGIT = '23456789'; // 去掉 0/1
-const P_SYMBOL = '!@#$%^&*-_=+?';
+const P_SYMBOL = '!@#$%&*-_'; // 与 PWD_ALLOWED_SYMBOLS 保持一致
 
 /** 不用模运算取随机下标，避免偏差 */
 function pickIndex(n) {
