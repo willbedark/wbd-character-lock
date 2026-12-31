@@ -8,8 +8,73 @@
 
 export const REPO_URL = 'https://github.com/willbedark/wbd-character-lock';
 export const LOCK_KEY = '_wbd_lock';
-export const ITERATIONS = 12000;
+/** PBKDF2 迭代轮数。旧卡把轮数写在 lock.it 里，改大不影响已有加密卡 */
+export const ITERATIONS = 200000;
 export const CARD_MSG = `该卡已被加密，无法导入。请安装插件：${REPO_URL}\n安装后可正常使用角色卡，无法查看角色信息。`;
+
+/* ------------------------------------------------------------------ */
+/* 密码强度策略                                                          */
+/* ------------------------------------------------------------------ */
+
+export const PWD_MIN_LEN = 10;
+
+const PWD_CLASSES = [
+    { key: 'lower', label: '小写字母 a-z', test: (s) => /[a-z]/.test(s) },
+    { key: 'upper', label: '大写字母 A-Z', test: (s) => /[A-Z]/.test(s) },
+    { key: 'digit', label: '数字 0-9', test: (s) => /[0-9]/.test(s) },
+    { key: 'symbol', label: '符号 !@#$%^&*', test: (s) => /[^A-Za-z0-9\s]/.test(s) },
+];
+
+/**
+ * 密码是否够硬：长度 ≥ PWD_MIN_LEN，且大写/小写/数字/符号四类全含，不许带空格。
+ * 只有导出时用这个把关；解密永远接受任意密码（否则旧卡就打不开了）。
+ */
+export function checkPassword(pw) {
+    const s = String(pw ?? '');
+    const tooShort = s.length < PWD_MIN_LEN;
+    const hasSpace = /\s/.test(s);
+    const classes = PWD_CLASSES.map((c) => ({ key: c.key, label: c.label, ok: c.test(s) }));
+    const missing = classes.filter((c) => !c.ok).map((c) => c.label);
+    return {
+        ok: !tooShort && !hasSpace && missing.length === 0,
+        len: s.length,
+        tooShort,
+        hasSpace,
+        classes,
+        missing,
+    };
+}
+
+const P_LOWER = 'abcdefghijkmnpqrstuvwxyz'; // 去掉 l/o，免得跟 1/0 看混
+const P_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // 去掉 I/O
+const P_DIGIT = '23456789'; // 去掉 0/1
+const P_SYMBOL = '!@#$%^&*-_=+?';
+
+/** 不用模运算取随机下标，避免偏差 */
+function pickIndex(n) {
+    const limit = Math.floor(256 / n) * n;
+    for (;;) {
+        const b = rnd(1)[0];
+        if (b < limit) return b % n;
+    }
+}
+
+/** 生成一个必然满足 checkPassword 的随机密码 */
+export function generatePassword(len = 16) {
+    const n = Math.max(PWD_MIN_LEN, Math.min(64, Number(len) || 16));
+    const pools = [P_LOWER, P_UPPER, P_DIGIT, P_SYMBOL];
+    const all = pools.join('');
+    const chars = pools.map((p) => p[pickIndex(p.length)]);
+    while (chars.length < n) chars.push(all[pickIndex(all.length)]);
+    for (let i = chars.length - 1; i > 0; i--) {
+        const j = pickIndex(i + 1);
+        const t = chars[i];
+        chars[i] = chars[j];
+        chars[j] = t;
+    }
+    return chars.join('');
+}
+
 
 /* ------------------------------------------------------------------ */
 /* 字节工具                                                             */

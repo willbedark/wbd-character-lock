@@ -137,4 +137,70 @@ ok('lockOnly 去掉 stub 标记', () => {
     assert.equal(l.ct, t.data.extensions._wbd_lock.ct);
 });
 
+console.log('\n[5] 密码强度策略');
+const { checkPassword, generatePassword, PWD_MIN_LEN } = core;
+ok('PWD_MIN_LEN = 10', () => assert.equal(PWD_MIN_LEN, 10));
+ok('合格：Abcdef123!（10 位四类齐）', () => assert.equal(checkPassword('Abcdef123!').ok, true));
+ok('缺大写 → 拒绝', () => {
+    const s = checkPassword('abcdef123!');
+    assert.equal(s.ok, false);
+    assert.deepEqual(s.missing, ['大写字母 A-Z']);
+});
+ok('缺小写 → 拒绝', () => {
+    const s = checkPassword('ABCDEFG123!');
+    assert.equal(s.ok, false);
+    assert.deepEqual(s.missing, ['小写字母 a-z']);
+});
+ok('缺数字 → 拒绝', () => {
+    const s = checkPassword('Abcdefghij!');
+    assert.equal(s.ok, false);
+    assert.deepEqual(s.missing, ['数字 0-9']);
+});
+ok('缺符号 → 拒绝', () => {
+    const s = checkPassword('Abcdef1234');
+    assert.equal(s.ok, false);
+    assert.deepEqual(s.missing, ['符号 !@#$%^&*']);
+});
+ok('9 位（四类齐）→ 拒绝', () => {
+    const s = checkPassword('Abcdef12!');
+    assert.equal(s.len, 9);
+    assert.equal(s.tooShort, true);
+    assert.equal(s.ok, false);
+});
+ok('带空格 → 拒绝', () => {
+    const s = checkPassword('Abcdef 123!');
+    assert.equal(s.hasSpace, true);
+    assert.equal(s.ok, false);
+});
+ok('随机生成 300 个：全部合格、长度对、互不相同', () => {
+    const set = new Set();
+    for (let i = 0; i < 300; i++) {
+        const p = generatePassword(12);
+        assert.equal(p.length, 12);
+        assert.equal(checkPassword(p).ok, true, `不合格: ${p}`);
+        set.add(p);
+    }
+    assert.equal(set.size, 300);
+});
+ok('generatePassword 太短会被拉到 10 位', () => assert.equal(generatePassword(4).length, 10));
+
+console.log('\n[6] 迭代轮数：新卡用 200000，旧卡（12000）照旧能开');
+function makeLock(text, password, it) {
+    const salt = core.rnd(16);
+    const iv = core.rnd(16);
+    const key = core.pbkdf2(password, salt, it, 32);
+    const msg = core.utf8(text);
+    const ks = core.keystream(key, iv, msg.length);
+    const ct = new Uint8Array(msg.length);
+    for (let i = 0; i < msg.length; i++) ct[i] = msg[i] ^ ks[i];
+    const macKey = core.sha256Bytes(core.concat(key, core.utf8('wbd-mac')));
+    const mac = core.hmacSha256(macKey, core.concat(iv, ct));
+    return { v: 1, kdf: 'pbkdf2-sha256', it, salt: core.b64(salt), iv: core.b64(iv), ct: core.b64(ct), mac: core.b64(mac) };
+}
+ok('12000 轮旧卡仍能解', () => {
+    const l = makeLock('旧卡内容', 'OldPass123!', 12000);
+    assert.equal(core.decryptText(l, 'OldPass123!'), '旧卡内容');
+});
+ok('新加密卡写的是 200000 轮', () => assert.equal(core.encryptText('x', 'Aa12345678!').it, 200000));
+
 console.log(`\n通过 ${pass} 项`);

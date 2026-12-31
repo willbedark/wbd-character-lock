@@ -20,6 +20,9 @@ import {
     REPO_URL,
     LOCK_KEY,
     CARD_MSG,
+    PWD_MIN_LEN,
+    checkPassword,
+    generatePassword,
     encryptText,
     decryptText,
     parsePng,
@@ -46,18 +49,63 @@ function toast(kind, msg) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 忙等遮罩（密钥派生是同步阻塞的，先让遮罩画出来再干活）                   */
+/* ------------------------------------------------------------------ */
+
+let busyEl = null;
+
+function hideBusy() {
+    if (busyEl) {
+        busyEl.remove();
+        busyEl = null;
+    }
+}
+
+function showBusy(text) {
+    hideBusy();
+    const el = document.createElement('div');
+    el.className = 'wbd-busy-mask';
+    el.innerHTML = `<div class="wbd-busy-box"><div class="wbd-busy-spin"></div><div class="wbd-busy-text"></div></div>`;
+    el.querySelector('.wbd-busy-text').textContent = text;
+    document.body.appendChild(el);
+    busyEl = el;
+}
+
+/** 跑一段同步重活，先让浏览器把遮罩画出来 */
+async function withBusy(text, fn) {
+    showBusy(text);
+    await new Promise((r) => setTimeout(r, 40));
+    try {
+        return fn();
+    } finally {
+        hideBusy();
+    }
+}
+
+/** 把 checkPassword 的结果说成人话 */
+function policyMessage(st) {
+    if (st.tooShort) return `密码至少 ${PWD_MIN_LEN} 位，现在只有 ${st.len} 位`;
+    if (st.hasSpace) return '密码里不要有空格';
+    if (st.missing.length) return `还缺：${st.missing.join('、')}`;
+    return '';
+}
+
+
+/* ------------------------------------------------------------------ */
 /* 密码弹窗                                                             */
 /* ------------------------------------------------------------------ */
 
 let modalOpen = false;
 
 /**
- * @param {{title:string, desc:string, confirmText:string, withConfirm?:boolean, showDelete?:boolean}} opts
+ * @param {{title:string, desc:string, confirmText:string, withConfirm?:boolean, showDelete?:boolean, policy?:boolean}} opts
+ *        policy=true 时启用导出密码强度校验（长度 + 四类字符），不达标不许提交
  * @returns {Promise<{password:string}|'delete'|null>}
  */
 function openPasswordModal(opts) {
     return new Promise((resolve) => {
         modalOpen = true;
+        const policy = !!opts.policy;
         const wrap = document.createElement('div');
         wrap.className = 'wbd-lock-mask';
         const desc = String(opts.desc || '').split('\n').map((l) => `<div>${l}</div>`).join('');
@@ -65,8 +113,10 @@ function openPasswordModal(opts) {
             <div class="wbd-lock-dialog" role="dialog" aria-modal="true">
                 <div class="wbd-lock-title">${opts.title}</div>
                 <div class="wbd-lock-desc">${desc}</div>
-                <input class="wbd-lock-input" type="password" autocomplete="new-password" placeholder="密码" />
+                <input class="wbd-lock-input" type="password" autocomplete="new-password" placeholder="${policy ? `密码（至少 ${PWD_MIN_LEN} 位）` : '密码'}" />
+                ${policy ? '<div class="wbd-lock-prow"><button class="wbd-lock-btn wbd-lock-gen" data-act="gen" type="button">🎲 随机生成 12 位密码</button></div>' : ''}
                 ${opts.withConfirm ? '<input class="wbd-lock-input wbd-lock-input2" type="password" autocomplete="new-password" placeholder="再输一次密码" />' : ''}
+                ${policy ? '<div class="wbd-lock-policy"></div>' : ''}
                 <div class="wbd-lock-error"></div>
                 <div class="wbd-lock-actions">
                     ${opts.showDelete ? '<button class="wbd-lock-btn wbd-lock-danger" data-act="delete">删除这张卡</button>' : ''}
@@ -79,6 +129,19 @@ function openPasswordModal(opts) {
         const inp = wrap.querySelector('.wbd-lock-input');
         const inp2 = wrap.querySelector('.wbd-lock-input2');
         const err = wrap.querySelector('.wbd-lock-error');
+        const policyBox = wrap.querySelector('.wbd-lock-policy');
+
+        const paintPolicy = () => {
+            if (!policyBox) return;
+            const st = checkPassword(inp.value);
+            const rows = [
+                `<div class="wbd-lock-prule ${st.tooShort ? 'bad' : 'ok'}">${st.tooShort ? '○' : '●'} 长度 ≥ ${PWD_MIN_LEN} 位（当前 ${st.len}）</div>`,
+                ...st.classes.map((c) => `<div class="wbd-lock-prule ${c.ok ? 'ok' : 'bad'}">${c.ok ? '●' : '○'} ${c.label}</div>`),
+                st.hasSpace ? '<div class="wbd-lock-prule bad">○ 不要带空格</div>' : '',
+            ];
+            policyBox.innerHTML = rows.join('');
+            policyBox.classList.toggle('wbd-lock-policy-ok', st.ok);
+        };
 
         const close = (val) => {
             wrap.remove();
@@ -94,7 +157,13 @@ function openPasswordModal(opts) {
                 return;
             }
             if (opts.withConfirm) {
-                if (pwd.length < 4) {
+                if (policy) {
+                    const st = checkPassword(pwd);
+                    if (!st.ok) {
+                        err.textContent = policyMessage(st);
+                        return;
+                    }
+                } else if (pwd.length < 4) {
                     err.textContent = '密码至少 4 位';
                     return;
                 }
@@ -102,8 +171,33 @@ function openPasswordModal(opts) {
                     err.textContent = '两次输入的密码不一致';
                     return;
                 }
+            } else if (policy) {
+                const st = checkPassword(pwd);
+                if (!st.ok) {
+                    err.textContent = policyMessage(st);
+                    return;
+                }
             }
             close({ password: pwd });
+        };
+
+        /** 随机生成：直接填满两个框，并切成明文让用户能抄 */
+        const doGenerate = () => {
+            const gen = generatePassword(12);
+            inp.value = gen;
+            inp.type = 'text';
+            if (inp2) {
+                inp2.value = gen;
+                inp2.type = 'text';
+            }
+            if (policyBox) paintPolicy();
+            err.textContent = '';
+            const hint = wrap.querySelector('.wbd-lock-gen-hint');
+            if (hint) hint.remove();
+            const h = document.createElement('div');
+            h.className = 'wbd-lock-gen-hint';
+            h.textContent = '已生成并填入，先抄到记事本 / 密码管理器——密码丢了这张卡就再也解不开。';
+            wrap.querySelector('.wbd-lock-prow').after(h);
         };
 
         const onKey = (e) => {
@@ -123,10 +217,14 @@ function openPasswordModal(opts) {
             const act = btn.dataset.act;
             if (act === 'cancel') return close(null);
             if (act === 'delete') return close('delete');
+            if (act === 'gen') return doGenerate();
             if (act === 'ok') return submit();
         });
 
         wrap.querySelectorAll('input').forEach((el) => {
+            el.addEventListener('input', () => {
+                if (policy) paintPolicy();
+            });
             el.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
                     e.preventDefault();
@@ -135,6 +233,7 @@ function openPasswordModal(opts) {
             });
         });
 
+        if (policy) paintPolicy();
         setTimeout(() => inp?.focus(), 30);
     });
 }
@@ -153,9 +252,10 @@ async function exportEncryptedPng() {
 
     const res = await openPasswordModal({
         title: '🔒 加密导出角色卡',
-        desc: `给「${ch.name}」设置一个密码。\n别人导入这张卡时必须安装插件并输入密码，才能拿到完整设定；没装插件只会看到一句提示。`,
+        desc: `给「${ch.name}」设置一个密码。\n别人导入这张卡时必须安装插件并输入密码，才能拿到完整设定；没装插件只会看到一句提示。\n密码至少 ${PWD_MIN_LEN} 位，且必须同时含大写字母、小写字母、数字、符号——太弱的密码挡不住暴力破解，等于白加密。`,
         confirmText: '加密导出',
         withConfirm: true,
+        policy: true,
     });
     if (!res || res === 'delete') return;
 
@@ -164,6 +264,7 @@ async function exportEncryptedPng() {
     try {
         // 先保存，保证导出的就是当前编辑后的内容
         await createOrEditCharacter();
+        showBusy('正在加密导出…（密钥派生需要几秒，请勿关闭页面）');
 
         const fresh = window.SillyTavern.getContext();
         const avatar = fresh.characters?.[fresh.characterId]?.avatar;
@@ -221,6 +322,8 @@ async function exportEncryptedPng() {
     } catch (err) {
         console.error('[wbd-lock] export failed', err);
         toast('error', `加密导出失败：${err?.message || err}`);
+    } finally {
+        hideBusy();
     }
 }
 
@@ -265,7 +368,7 @@ async function unlockImportFile(file) {
     });
     if (res === null || res === 'delete') return null;
 
-    const plain = decryptText(lock, res.password);
+    const plain = await withBusy('正在解密角色卡…（密钥派生需要几秒）', () => decryptText(lock, res.password));
     if (plain === null) {
         toast('error', '密码错误，无法导入这张角色卡');
         return null;
@@ -391,11 +494,11 @@ function guardEditorOpen(viaClick) {
         if (oldPanel) oldPanel.remove();
 
         openPasswordModal({
-            title: '🔒 该卡已加密',
-            desc: `该卡已加密，请输入密码解锁编辑权限「${ch.name}」。\n聊天不需要密码。`,
+            title: '该卡已加密，请输入密码解锁编辑权限',
+            desc: `角色：${ch.name}\n聊天不需要密码，可以直接开新会话。`,
             confirmText: '解锁编辑',
             showDelete: true,
-        }).then((res) => {
+        }).then(async (res) => {
             const block = document.getElementById('rm_ch_create_block');
             if (res === null) {
                 // 取消：如果酒馆已经把编辑面板开出来了，就换成内嵌解锁面板，别留一片空白
@@ -408,7 +511,7 @@ function guardEditorOpen(viaClick) {
                 if (confirm(`确定删除「${ch.name}」？聊天记录会一起删除。`)) deleteCharacterByAvatar(ch.avatar);
                 return;
             }
-            if (decryptText(lock, res.password) === null) {
+            if ((await withBusy('正在校验密码…', () => decryptText(lock, res.password))) === null) {
                 toast('error', '密码错误');
                 if (block && block.classList.contains('wbd-locked')) {
                     buildPanelInto(block, ch, lock);
@@ -447,13 +550,13 @@ function buildPanelInto(block, ch, lock) {
 
     const input = panel.querySelector('#wbd-lock-panel-input');
     const err = panel.querySelector('#wbd-lock-panel-error');
-    const submit = () => {
+    const submit = async () => {
         const pwd = String(input.value || '');
         if (!pwd) {
             err.textContent = '请输入密码';
             return;
         }
-        if (decryptText(lock, pwd) === null) {
+        if ((await withBusy('正在校验密码…', () => decryptText(lock, pwd))) === null) {
             err.textContent = '密码错误';
             return;
         }
@@ -569,6 +672,9 @@ if (document.readyState === 'loading') {
 
 // 调试入口
 window.__wbdCharacterLock = {
+    PWD_MIN_LEN,
+    checkPassword,
+    generatePassword,
     encryptText,
     decryptText,
     parsePng,
