@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "willbedark",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "homePage": "https://github.com/willbedark/wbd-character-lock",
-    "description": "给角色卡加密：加密导出后，别人必须安装本插件并输入密码才能拿到完整设定；日常聊天不需要密码，只有查看/编辑角色卡时才需要解锁；导入过的加密卡不允许再裸导出，只能按原作者密码加密转发。"
+    "description": "给角色卡加密：导入加密卡不再问密码，第一次点开时才输作者密码解锁；之后聊天免密、设定上锁；加密卡不允许再裸导出，只能按原作者密码加密转发。"
 }

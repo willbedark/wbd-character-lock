@@ -4,8 +4,8 @@
  *
  *  - 加密导出：卡 JSON 加密后塞进 PNG 的 chara / ccv3，明面只剩一句提示。
  *  - 无插件导入：只能得到一张「已被加密」的壳卡，拿不到任何设定。
- *  - 有插件导入：解密后完整导入，之后聊天不需要密码。
- *  - 编辑加锁：看/改设定要密码，解锁只在当前页面有效。
+ *  - 有插件导入：**不问密码**，壳卡直接进列表（v1.3.0 起）。
+ *  - 第一次点开这张卡：输一次密码 → 解密并写回明文 → 之后聊天免密、设定仍上锁。
  *  - 导出封锁：加密卡不允许再裸导出，唯一的出口是「加密转发」（密码沿用原作者的）。
  */
 
@@ -21,6 +21,7 @@ import {
     REPO_URL,
     LOCK_KEY,
     CARD_MSG,
+    CARD_MSG_INSTALLED,
     PWD_MIN_LEN,
     checkPassword,
     generatePassword,
@@ -412,12 +413,11 @@ function fakeResponse(body, status = 200) {
 }
 
 /**
- * 判断上传的 PNG 是不是加密壳卡：
- *  - 不是 → 原样放行
- *  - 是且用户取消/密码错 → 返回 null（调用方给空响应）
- *  - 是且解密成功 → 返回解好密的 File
+ * 导入时的处理（乙案：导入不问密码）
+ *  - 普通卡 → 原样放行
+ *  - 加密壳卡 → 把提示语换成「装了插件的人」那一版，安静导入，等第一次点开这张卡再要密码
  */
-async function unlockImportFile(file) {
+async function prepareImportFile(file) {
     if (!/\.png$/i.test(file.name)) return file;
 
     const chunks = parsePng(new Uint8Array(await file.arrayBuffer()));
@@ -434,39 +434,16 @@ async function unlockImportFile(file) {
     }
 
     const lock = lockOf(card);
-    if (!lock) return file;
-    if (!lock.stub) return file; // 已解过密的卡，直接放行
+    if (!lock || !lock.stub) return file; // 普通卡 / 已经解过密的卡：直接放行
 
-    const res = await openPasswordModal({
-        title: '🔒 该角色卡已加密',
-        desc: `「${String(card?.data?.name || '').replace(/^🔒\s*/, '')}」需要密码才能导入。\n导入后聊天不需要密码，只有查看/编辑设定时才需要。`,
-        confirmText: '解密并导入',
-    });
-    if (res === null || res === 'delete') return null;
+    card.data = card.data || {};
+    card.data.description = CARD_MSG_INSTALLED;
+    card.data.first_mes = CARD_MSG_INSTALLED;
+    card.data.creator_notes = `🔒 该卡由 wbd-character-lock 加密。点开这张卡并输入作者密码即可解锁。`;
 
-    const t0 = performance.now();
-    const plain = await withBusy('正在解密角色卡…（密钥派生需要几秒）', () => decryptText(lock, res.password));
-    lastDecryptMs = Math.round(performance.now() - t0);
-    if (plain === null) {
-        toast('error', '密码错误，无法导入这张角色卡');
-        return null;
-    }
-
-    let real;
-    try {
-        real = JSON.parse(plain);
-    } catch {
-        toast('error', '解密后的数据损坏，无法导入');
-        return null;
-    }
-
-    real.data = real.data || {};
-    real.data.extensions = real.data.extensions || {};
-    real.data.extensions[LOCK_KEY] = lockOnly(lock);
-
-    const realText = JSON.stringify(real);
-    setCardText(chunks, 'chara', realText);
-    const v3 = JSON.parse(realText);
+    const stubText = JSON.stringify(card);
+    setCardText(chunks, 'chara', stubText);
+    const v3 = JSON.parse(stubText);
     v3.spec = 'chara_card_v3';
     v3.spec_version = '3.0';
     setCardText(chunks, 'ccv3', JSON.stringify(v3));
@@ -475,7 +452,7 @@ async function unlockImportFile(file) {
 }
 
 let fetchPatched = false;
-/** 上一次导入各阶段耗时，用来判断慢在哪 */
+/** 上一次解锁时的解密耗时 */
 let lastDecryptMs = 0;
 
 function patchFetch() {
@@ -489,14 +466,10 @@ function patchFetch() {
             if (/\/api\/characters\/import(\?|$)/.test(url) && init && init.body instanceof FormData) {
                 const file = init.body.get('avatar');
                 if (file instanceof File) {
-                    const mapped = await unlockImportFile(file);
-                    if (mapped === null) {
-                        return fakeResponse({});
-                    }
-                    if (mapped !== file) {
-                        init.body.set('avatar', mapped, mapped.name);
-                        // 解密完成后就是纯上传，慢也是酒馆/磁盘的事，给用户一句话别以为卡死了
-                        showBusy('正在上传角色卡…（酒馆装在 U 盘/慢盘上时，这一步最久）');
+                    const prepared = await prepareImportFile(file);
+                    if (prepared !== file) {
+                        init.body.set('avatar', prepared, prepared.name);
+                        showBusy('正在导入加密卡…（第一次点开这张卡时再输密码）');
                         const tUp = performance.now();
                         try {
                             return await orig(input, init);
@@ -509,7 +482,6 @@ function patchFetch() {
                             };
                         }
                     }
-                    window.__wbdLastImport = { decryptMs: lastDecryptMs, uploadMs: 0, at: Date.now() };
                 }
             }
         } catch (err) {
@@ -537,6 +509,112 @@ function isLockedNow() {
     if (!lockOf(ch)) return null;
     if (unlocked.has(ch.avatar)) return null;
     return { ch, lock: lockOf(ch) };
+}
+
+/** 这张卡是不是「还没解锁过的壳卡」（乙案里第一次点开时才要密码） */
+function isStubChar(ch) {
+    const lock = lockOf(ch);
+    return !!(lock && lock.stub);
+}
+
+/**
+ * 把解密出来的完整卡写回酒馆那张 PNG（图不动，只换文本块）。
+ * 酒馆的 /api/characters/edit 在没有上传新图时就是原地重写 chara 数据。
+ */
+async function persistPlainCard(ch, real) {
+    const d = real.data || {};
+    const ext = d.extensions || {};
+    const depth = ext.depth_prompt || {};
+    const body = {
+        avatar_url: ch.avatar,
+        ch_name: d.name || real.name || String(ch.name || '').replace(/^🔒\s*/, ''),
+        chat: ch.chat || '',
+        description: d.description || '',
+        personality: d.personality || '',
+        scenario: d.scenario || '',
+        first_mes: d.first_mes || '',
+        mes_example: d.mes_example || '',
+        creator_notes: d.creator_notes || '',
+        system_prompt: d.system_prompt || '',
+        post_history_instructions: d.post_history_instructions || '',
+        tags: Array.isArray(d.tags) ? d.tags : [],
+        creator: d.creator || '',
+        character_version: d.character_version || '',
+        alternate_greetings: Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [],
+        extensions: JSON.stringify(ext),
+        world: ext.world || '',
+        talkativeness: ext.talkativeness ?? 0.5,
+        fav: String(ext.fav === true),
+        depth_prompt_prompt: depth.prompt || '',
+        depth_prompt_depth: depth.depth ?? 4,
+        depth_prompt_role: depth.role || 'system',
+        json_data: JSON.stringify(real),
+    };
+    const resp = await fetch('/api/characters/edit', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+}
+
+/**
+ * 乙案主流程：第一次用这张卡 → 要密码 → 解密 → 写回明文 → 之后聊天免密、设定仍上锁
+ * @returns {Promise<boolean>} 是否解锁成功
+ */
+async function unlockAndPersist(ch, lock) {
+    if (!ch || !lock || !lock.stub) return false;
+
+    const name = String(ch.name || '').replace(/^🔒\s*/, '');
+    const res = await openPasswordModal({
+        title: '该卡已加密，请输入作者密码',
+        desc: `「${name}」还没有解锁。\n输入密码后就能正常聊天、查看设定；密码由原作者保管，插件不会保存它。\n解锁只在当前页面有效，刷新后设定会重新上锁。`,
+        confirmText: '解锁这张卡',
+        showDelete: true,
+    });
+    if (res === null) return false;
+    if (res === 'delete') {
+        if (confirm(`确定删除「${name}」？聊天记录会一起删除。`)) deleteCharacterByAvatar(ch.avatar);
+        return false;
+    }
+
+    const t0 = performance.now();
+    const plain = await withBusy('正在解密角色卡…（密钥派生需要几秒）', () => decryptText(lock, res.password));
+    lastDecryptMs = Math.round(performance.now() - t0);
+    if (plain === null) {
+        toast('error', '密码错误，这张卡还没解开');
+        return false;
+    }
+
+    let real;
+    try {
+        real = JSON.parse(plain);
+    } catch {
+        toast('error', '解密后的数据损坏，无法解锁');
+        return false;
+    }
+
+    real.data = real.data || {};
+    real.data.extensions = real.data.extensions || {};
+    real.data.extensions[LOCK_KEY] = lockOnly(lock);
+
+    try {
+        await withBusy('正在把角色卡写回酒馆…', () => persistPlainCard(ch, real));
+    } catch (err) {
+        console.error('[wbd-lock] persist failed', err);
+        toast('error', `写回角色卡失败：${err?.message || err}`);
+        return false;
+    }
+
+    unlocked.add(ch.avatar);
+    pwdCache.set(ch.avatar, res.password);
+    toast('success', `「${name}」已解锁，现在可以直接开聊`);
+
+    const ctx = window.SillyTavern.getContext();
+    await ctx.getCharacters();
+    const idx = ctx.characters.findIndex((c) => c.avatar === ch.avatar);
+    if (idx >= 0) await ctx.selectCharacterById(idx);
+    return true;
 }
 
 function buildLockPanel(container) {
@@ -582,6 +660,13 @@ function guardEditorOpen(viaClick) {
     const hit = isLockedNow();
     if (!hit) return false;
     const { ch, lock } = hit;
+
+    // 壳卡：还没解锁过，先走「解密写回」那条路
+    // 只有用户真的点了「编辑」按钮（viaClick）才要密码；酒馆自己刷新面板时不要弹
+    if (lock.stub) {
+        if (viaClick && !modalOpen) unlockAndPersist(ch, lock);
+        return true;
+    }
 
     if (viaClick) {
         // 先把可能已经出现的编辑面板盖住，确保同一时刻只有一个密码入口
@@ -707,6 +792,47 @@ function bindEditorGuards() {
     });
 }
 
+/**
+ * 角色列表里点一张加密壳卡：先把密码要了、把卡解开，再让它正常进卡
+ */
+function bindCardListGuard() {
+    // 刷新页面时酒馆会「自动恢复上次选中的角色」，那不是用户点开的，不该弹密码框
+    let lastGesture = 0;
+    const markGesture = () => { lastGesture = Date.now(); };
+    for (const evt of ['pointerdown', 'keydown', 'touchstart']) {
+        document.addEventListener(evt, markGesture, true);
+    }
+
+    document.addEventListener(
+        'click',
+        (e) => {
+            const cardEl = e.target.closest('#rm_print_characters_block .character_select');
+            if (!cardEl) return;
+            const id = Number(cardEl.getAttribute('data-chid'));
+            if (!Number.isInteger(id) || id < 0) return;
+            const ctx = window.SillyTavern.getContext();
+            const ch = ctx.characters?.[id];
+            if (!isStubChar(ch)) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            if (!modalOpen) unlockAndPersist(ch, lockOf(ch));
+        },
+        true,
+    );
+
+    // 兜底：不管从哪条路把壳卡选中了（含刷新后自动选中），都要先解锁
+    eventSource.on(event_types.CHARACTER_SELECTED, () => {
+        setTimeout(() => {
+            // 页面加载自动恢复选中（没有用户手势）时不弹，免得每次刷新都被密码框拦一下
+            if (Date.now() - lastGesture > 2500) return;
+            const ch = activeChar();
+            if (!isStubChar(ch) || modalOpen) return;
+            unlockAndPersist(ch, lockOf(ch));
+        }, 350);
+    });
+}
+
 /* ------------------------------------------------------------------ */
 /* 导出菜单里插一项                                                     */
 /* ------------------------------------------------------------------ */
@@ -775,6 +901,7 @@ function bindExportClick() {
 function boot() {
     patchFetch();
     bindEditorGuards();
+    bindCardListGuard();
     bindExportClick();
 
     const watch = () => {
@@ -813,8 +940,11 @@ window.__wbdCharacterLock = {
     makeStubFromLock,
     exportEncryptedPng,
     exportResend,
-    unlockImportFile,
+    prepareImportFile,
+    unlockAndPersist,
+    persistPlainCard,
     REPO_URL,
     CARD_MSG,
+    CARD_MSG_INSTALLED,
     EXPORT_BLOCKED_MSG,
 };

@@ -11,6 +11,8 @@ export const LOCK_KEY = '_wbd_lock';
 /** PBKDF2 迭代轮数。旧卡把轮数写在 lock.it 里，改大不影响已有加密卡 */
 export const ITERATIONS = 200000;
 export const CARD_MSG = `该卡已被加密，无法导入。请安装插件：${REPO_URL}\n安装后可正常使用角色卡，无法查看角色信息。`;
+/** 装了插件的人导入后看到的那句提示（乙案：导入不弹密码，第一次点开再解） */
+export const CARD_MSG_INSTALLED = `🔒 该角色卡已被加密。\n点开这张卡，输入作者密码就能解锁正常聊天；密码只有原作者知道。`;
 /** 加密卡（已在本地解密过的）一律不准走酒馆原生导出 */
 export const EXPORT_BLOCKED_MSG = '此卡为加密卡，无法导出';
 
