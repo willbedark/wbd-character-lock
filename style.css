@@ -241,3 +241,39 @@
     to { transform: rotate(360deg); }
 }
 
+
+/* ---------------- 磨砂罩（v1.4.0 遮罩卡） ---------------- */
+
+.wbd-mask {
+    position: absolute;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    border-radius: 8px;
+    cursor: pointer;
+    background: rgba(12, 15, 23, 0.55);
+    backdrop-filter: blur(7px) saturate(0.85);
+    -webkit-backdrop-filter: blur(7px) saturate(0.85);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.10) inset, 0 0 18px rgba(12, 15, 23, 0.45);
+    overflow: hidden;
+    pointer-events: auto;
+    transition: background 0.15s ease;
+}
+
+.wbd-mask:hover {
+    background: rgba(12, 15, 23, 0.62);
+}
+
+.wbd-mask-text {
+    color: #fff;
+    font-size: 13px;
+    letter-spacing: 0.08em;
+    text-align: center;
+    line-height: 1.5;
+    padding: 0 10px;
+    text-shadow: 0 0 14px rgba(255, 255, 255, 0.45), 0 0 2px rgba(0, 0, 0, 0.6);
+    user-select: none;
+    pointer-events: none;
+}

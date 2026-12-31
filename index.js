@@ -36,6 +36,14 @@ import {
     lockOf,
     lockOnly,
     EXPORT_BLOCKED_MSG,
+    MASK_CHUNK,
+    MASK_MODE,
+    makeMaskLock,
+    verifyMaskPassword,
+    maskPayload,
+    makeMaskStub,
+    readMaskCard,
+    removeCardText,
 } from './core.js';
 
 /* ------------------------------------------------------------------ */
@@ -259,6 +267,150 @@ function downloadPng(bytes, fileName) {
     }, 4000);
 }
 
+/* ------------------------------------------------------------------ */
+/* 遮罩卡导出（v1.4.0）：导入/聊天全程免密，界面用磨砂罩挡住            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 取某张卡导出的 PNG 原始字节。
+ * 刻意用 XHR 而不是 fetch：酒馆里别的扩展（工作台、Slash-Runner）会包 window.fetch，
+ * 一层套一层时 POST 可能被中途打断（表现为 "Failed to fetch"）。XHR 不进这条链，稳。
+ */
+function exportPngBytes(avatar) {
+    return new Promise((resolve, reject) => {
+        let headers = {};
+        try { headers = (typeof getRequestHeaders === 'function' ? getRequestHeaders() : {}) || {}; } catch { }
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/characters/export', true);
+        xhr.responseType = 'arraybuffer';
+        xhr.timeout = 120000;
+        for (const k in headers) { try { xhr.setRequestHeader(k, headers[k]); } catch { } }
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) resolve(new Uint8Array(xhr.response));
+            else reject(new Error(`HTTP ${xhr.status}`));
+        };
+        xhr.onerror = () => reject(new Error('导出请求失败（网络或服务端中断）'));
+        xhr.ontimeout = () => reject(new Error('导出超时'));
+        try {
+            xhr.send(JSON.stringify({ format: 'png', avatar_url: avatar }));
+        } catch (err) {
+            reject(err);
+        }
+    });
+}
+
+async function exportMaskedPng() {
+    const ctx = window.SillyTavern.getContext();
+    const ch = ctx.characters?.[ctx.characterId];
+    if (!ch) {
+        toast('warning', '当前没有选中角色，先打开一个角色再导出');
+        return;
+    }
+
+    const res = await openPasswordModal({
+        title: '🔒 遮罩导出角色卡',
+        desc: `给「${ch.name}」设置一个密码。\n别人拿到这张卡：导入不用密码、聊天不用密码，但想查看/编辑设定、世界书、正则，所有创作字段都会被磨砂罩挡住，只有输对密码才能揭开。\n密码至少 ${PWD_MIN_LEN} 位，且必须同时含大写字母、小写字母、数字、符号。`,
+        confirmText: '遮罩导出',
+        withConfirm: true,
+        policy: true,
+    });
+    if (!res || res === 'delete') return;
+    const password = res.password;
+
+    try {
+        await createOrEditCharacter();
+        showBusy('正在打包遮罩卡…');
+
+        const fresh = window.SillyTavern.getContext();
+        const avatar = fresh.characters?.[fresh.characterId]?.avatar;
+        if (!avatar) {
+            toast('error', '导出失败：拿不到角色文件名');
+            return;
+        }
+
+        const raw = await exportPngBytes(avatar);
+        const chunks = parsePng(raw);
+        if (!chunks) {
+            toast('error', '导出失败：返回的不是有效 PNG');
+            return;
+        }
+        const originalText = readCardText(chunks, 'chara');
+        if (!originalText) {
+            toast('error', '导出失败：这张卡没有角色数据');
+            return;
+        }
+
+        hideBusy();
+        const lock = await withBusy('正在生成遮罩密码校验…', () => makeMaskLock(password));
+        const stub = makeMaskStub(originalText, lock);
+
+        setCardText(chunks, 'chara', JSON.stringify(stub));
+        const v3 = JSON.parse(JSON.stringify(stub));
+        v3.spec = 'chara_card_v3';
+        v3.spec_version = '3.0';
+        setCardText(chunks, 'ccv3', JSON.stringify(v3));
+        setCardText(chunks, MASK_CHUNK, maskPayload(originalText, lock));
+
+        const fileName = String(avatar).replace(/\.png$/i, '') + '_locked.png';
+        downloadPng(encodePng(chunks), fileName);
+        toast('success', `已遮罩导出：${fileName}`);
+    } catch (err) {
+        console.error('[wbd-lock] masked export failed', err);
+        toast('error', `遮罩导出失败：${err?.message || err}`);
+    } finally {
+        hideBusy();
+    }
+}
+
+/** 遮罩卡的转发：把当前内容重新打成遮罩卡，密码校验沿用作者那把 */
+async function exportResendMask() {
+    const ch = activeChar();
+    const lock = lockOf(ch);
+    if (!ch || !lock) {
+        toast('warning', '这张卡不是加密卡，直接走普通导出就行');
+        return;
+    }
+    try {
+        showBusy('正在打包遮罩卡…');
+        const raw = await exportPngBytes(ch.avatar);
+        const chunks = parsePng(raw);
+        if (!chunks) {
+            toast('error', '导出失败：返回的不是有效 PNG');
+            return;
+        }
+        const currentText = readCardText(chunks, 'chara');
+        if (!currentText) {
+            toast('error', '导出失败：这张卡没有角色数据');
+            return;
+        }
+        const keep = {
+            v: 1,
+            mode: MASK_MODE,
+            kdf: 'pbkdf2-sha256',
+            it: lock.it,
+            salt: lock.salt,
+            ph: lock.ph,
+            id: lock.id,
+        };
+        const stubCard = makeMaskStub(currentText, keep);
+        setCardText(chunks, 'chara', JSON.stringify(stubCard));
+        const v3 = JSON.parse(JSON.stringify(stubCard));
+        v3.spec = 'chara_card_v3';
+        v3.spec_version = '3.0';
+        setCardText(chunks, 'ccv3', JSON.stringify(v3));
+        setCardText(chunks, MASK_CHUNK, maskPayload(currentText, keep));
+
+        const fileName = String(ch.avatar).replace(/\.png$/i, '') + '_locked.png';
+        downloadPng(encodePng(chunks), fileName);
+        toast('success', '已遮罩转发（密码仍是原作者那把）');
+    } catch (err) {
+        console.error('[wbd-lock] mask resend failed', err);
+        toast('error', `遮罩转发失败：${err?.message || err}`);
+    } finally {
+        hideBusy();
+    }
+}
+
 async function exportEncryptedPng() {
     const ctx = window.SillyTavern.getContext();
     const ch = ctx.characters?.[ctx.characterId];
@@ -290,17 +442,8 @@ async function exportEncryptedPng() {
             return;
         }
 
-        const resp = await fetch('/api/characters/export', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ format: 'png', avatar_url: avatar }),
-        });
-        if (!resp.ok) {
-            toast('error', `导出失败：HTTP ${resp.status}`);
-            return;
-        }
-
-        const chunks = parsePng(new Uint8Array(await resp.arrayBuffer()));
+        const raw = await exportPngBytes(avatar);
+        const chunks = parsePng(raw);
         if (!chunks) {
             toast('error', '导出失败：返回的不是有效 PNG');
             return;
@@ -358,16 +501,8 @@ async function exportResend() {
 
     try {
         showBusy('正在打包加密卡…');
-        const resp = await fetch('/api/characters/export', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ format: 'png', avatar_url: ch.avatar }),
-        });
-        if (!resp.ok) {
-            toast('error', `导出失败：HTTP ${resp.status}`);
-            return;
-        }
-        const chunks = parsePng(new Uint8Array(await resp.arrayBuffer()));
+        const raw = await exportPngBytes(ch.avatar);
+        const chunks = parsePng(raw);
         if (!chunks) {
             toast('error', '导出失败：返回的不是有效 PNG');
             return;
@@ -422,6 +557,33 @@ async function prepareImportFile(file) {
 
     const chunks = parsePng(new Uint8Array(await file.arrayBuffer()));
     if (!chunks) return file;
+
+    // ① 遮罩卡：明文就藏在自定义 chunk 里，导入这一步不需要密码
+    const masked = readMaskCard(chunks);
+    if (masked) {
+        let plain;
+        try {
+            plain = JSON.parse(masked.plainText);
+        } catch {
+            return file;
+        }
+        plain.data = plain.data || {};
+        plain.data.extensions = plain.data.extensions || {};
+        // 去掉壳卡标记：导入后就是一张正常的明文卡，靠磨砂罩挡创作内容
+        const cleanLock = { ...masked.lock };
+        delete cleanLock.stub;
+        plain.data.extensions[LOCK_KEY] = cleanLock;
+        const text = JSON.stringify(plain);
+
+        setCardText(chunks, 'chara', text);
+        const v3 = JSON.parse(text);
+        v3.spec = 'chara_card_v3';
+        v3.spec_version = '3.0';
+        setCardText(chunks, 'ccv3', JSON.stringify(v3));
+        removeCardText(chunks, MASK_CHUNK);
+
+        return new File([encodePng(chunks)], file.name, { type: 'image/png' });
+    }
 
     const text = readCardText(chunks, 'ccv3') || readCardText(chunks, 'chara');
     if (!text) return file;
@@ -506,9 +668,12 @@ function activeChar() {
 
 function isLockedNow() {
     const ch = activeChar();
-    if (!lockOf(ch)) return null;
+    const lock = lockOf(ch);
+    if (!lock) return null;
+    // 遮罩卡走「磨砂罩」那条线，不拦编辑面板
+    if (lock.mode === MASK_MODE) return null;
     if (unlocked.has(ch.avatar)) return null;
-    return { ch, lock: lockOf(ch) };
+    return { ch, lock };
 }
 
 /** 这张卡是不是「还没解锁过的壳卡」（乙案里第一次点开时才要密码） */
@@ -764,6 +929,204 @@ function buildPanelInto(block, ch, lock) {
     return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* 磨砂罩（v1.4.0）                                                     */
+/*   遮罩卡：导入、聊天全程免密；所有创作字段默认盖一层磨砂幕布，        */
+/*   点幕布输作者密码才揭开（本页有效，刷新后重新盖上）。                */
+/* ------------------------------------------------------------------ */
+
+/** 本页已经输密码揭开的遮罩卡 */
+const maskRevealed = new Set();
+
+function isMaskCard(ch) {
+    const lock = lockOf(ch);
+    return !!(lock && lock.mode === MASK_MODE && !lock.stub);
+}
+
+function maskNeeded(ch) {
+    return !!ch && isMaskCard(ch) && !maskRevealed.has(ch.avatar);
+}
+
+function clearMasks() {
+    document.querySelectorAll('.wbd-mask').forEach((m) => {
+        try {
+            m.__ro?.disconnect();
+        } catch {
+            /* ignore */
+        }
+        m.__sync = null;
+        m.remove();
+    });
+    document.querySelectorAll('*').forEach((el) => {
+        if (el.__wbdMask && !el.__wbdMask.isConnected) {
+            delete el.__wbdMask;
+            if (el.parentElement?.dataset?.wbdRel) {
+                el.parentElement.style.position = '';
+                delete el.parentElement.dataset.wbdRel;
+            }
+        }
+    });
+}
+
+/** 给一个输入控件盖一层幕布，尺寸跟着控件走（拉长也跟着变） */
+function attachMask(el) {
+    if (!el || el.offsetWidth < 6 || el.offsetHeight < 6) return;
+    if (el.__wbdMask && el.__wbdMask.isConnected) {
+        el.__wbdMask.__sync?.();
+        return;
+    }
+    const host = el.parentElement;
+    if (!host) return;
+    if (getComputedStyle(host).position === 'static') {
+        host.style.position = 'relative';
+        host.dataset.wbdRel = '1';
+    }
+    const m = document.createElement('div');
+    m.className = 'wbd-mask';
+    m.innerHTML = '<span class="wbd-mask-text">已加密，无法查看详情</span>';
+    host.appendChild(m);
+
+    const sync = () => {
+        if (!m.isConnected || !el.isConnected) return;
+        const hr = host.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        m.style.left = `${Math.round(er.left - hr.left)}px`;
+        m.style.top = `${Math.round(er.top - hr.top)}px`;
+        m.style.width = `${Math.round(er.width)}px`;
+        m.style.height = `${Math.round(er.height)}px`;
+    };
+    m.__sync = sync;
+    el.__wbdMask = m;
+    sync();
+    if (window.ResizeObserver) {
+        m.__ro = new ResizeObserver(sync);
+        m.__ro.observe(el);
+    }
+}
+
+/** 会盖罩的创作字段（ST 1.19 + 工作台改造后的 id；找不到就跳过） */
+const MASK_FIELD_IDS = [
+    'description_textarea',
+    'personality_textarea',
+    'scenario_pole',
+    'scenario_textarea',
+    'mes_example_textarea',
+    'creator_notes_textarea',
+    'system_prompt_textarea',
+    'post_history_instructions_textarea',
+    'tags_textarea',
+    'tagInput',
+    'firstmessage_textarea',
+    'alternate_greetings',
+    'mf_wincss_textarea',
+    'mf_theater_textarea',
+    'character_name_pole',
+    'avatar_div',
+    'avatar_controls',
+    'mf-regex-wrap',
+];
+
+function applyMasks() {
+    const ctx = window.SillyTavern.getContext();
+    const ch = ctx.characters?.[ctx.characterId];
+    if (!maskNeeded(ch)) {
+        if (document.querySelector('.wbd-mask')) clearMasks();
+        return;
+    }
+    // 编辑面板里能点的输入控件：描述/开场白/窗口美化/HTML开场这些在 #rm_ch_create_block，
+    // personality / scenario / 示例对话 / 系统提示 / 作者注释不在它里面（ST 用 form 属性远程关联），
+    // 所以再按字段 id 逐个补一遍。
+    const scope = document.getElementById('rm_ch_create_block');
+    if (scope) {
+        scope.querySelectorAll('textarea, input[type="text"], input[type="search"], [contenteditable="true"], .text_pole').forEach(attachMask);
+    }
+    for (const id of MASK_FIELD_IDS) {
+        const el = document.getElementById(id);
+        if (el) attachMask(el);
+    }
+    const renameInput = document.querySelector('#mf-rename-row .mf-rename-input');
+    if (renameInput) attachMask(renameInput);
+    document.querySelectorAll('.wbd-mask').forEach((m) => m.__sync?.());
+}
+
+let maskModalBusy = false;
+async function askMaskPassword(ch, lock) {
+    if (!ch || !lock || maskModalBusy) return false;
+    maskModalBusy = true;
+    try {
+        const res = await openPasswordModal({
+            title: '已加密，无法查看详情',
+            desc: `「${String(ch.name).replace(/^🔒\s*/, '')}」的作者把创作部分锁起来了。\n输入作者密码就能查看本页的设定、开场白、世界书、正则；刷新页面后会重新上锁。`,
+            confirmText: '解锁查看',
+        });
+        if (!res || res === 'delete') return false;
+        const ok = await withBusy('正在校验密码…', () => verifyMaskPassword(lock, res.password));
+        if (!ok) {
+            toast('error', '密码错误');
+            return false;
+        }
+        maskRevealed.add(ch.avatar);
+        clearMasks();
+        toast('success', '已解锁，本页内可以直接查看和编辑');
+        return true;
+    } finally {
+        maskModalBusy = false;
+    }
+}
+
+function bindMaskLayer() {
+    // 点幕布 → 输密码
+    document.addEventListener(
+        'click',
+        (e) => {
+            const m = e.target.closest('.wbd-mask');
+            if (!m) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            const ch = activeChar();
+            if (!maskNeeded(ch)) {
+                clearMasks();
+                return;
+            }
+            askMaskPassword(ch, lockOf(ch));
+        },
+        true,
+    );
+
+    // 世界书这类弹窗式入口：没揭罩就先要密码，密码对了再放行
+    document.addEventListener(
+        'click',
+        (e) => {
+            const ch = activeChar();
+            if (!maskNeeded(ch)) return;
+            const btn = e.target.closest('#world_button, #chat_lorebook_button');
+            if (!btn) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            const target = btn;
+            askMaskPassword(ch, lockOf(ch)).then((ok) => {
+                if (ok) setTimeout(() => target.click(), 30);
+            });
+        },
+        true,
+    );
+
+    // 展开高级定义、切换页签之类的 DOM 变化，补盖新出现的字段
+    if (window.MutationObserver) {
+        let t = null;
+        const obs = new MutationObserver(() => {
+            if (t) return;
+            t = setTimeout(() => {
+                t = null;
+                applyMasks();
+            }, 120);
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+    }
+}
+
 function bindEditorGuards() {
     document.addEventListener(
         'click',
@@ -838,6 +1201,7 @@ function bindCardListGuard() {
 /* ------------------------------------------------------------------ */
 
 const EXPORT_ITEM_ID = 'wbd-export-encrypted';
+const MASK_ITEM_ID = 'wbd-export-masked';
 
 /** 当前选中的是不是「加密卡」（解密导入过的、带编辑锁的那种） */
 function lockedChar() {
@@ -850,18 +1214,35 @@ function lockedChar() {
 function bindExportMenu() {
     const popup = document.getElementById('export_format_popup');
     if (!popup) return;
+    // 加密卡只有「转发」这两条出口，标签跟着卡片状态走
+    const locked = !!lockedChar();
+
+    let maskItem = document.getElementById(MASK_ITEM_ID);
+    if (!maskItem) {
+        maskItem = document.createElement('div');
+        maskItem.id = MASK_ITEM_ID;
+        maskItem.className = 'export_format list-group-item';
+        popup.insertBefore(maskItem, popup.firstChild);
+    }
+    maskItem.dataset.wbdExport = locked ? 'mask-resend' : 'mask-export';
+    maskItem.textContent = locked ? '🔒 遮罩转发（导入免密，沿用作者遮罩）' : '🔒 遮罩导出（导入/聊天免密）';
+    maskItem.title = '导入不用密码、聊天不用密码；设定/世界书/正则会被磨砂罩挡住，输作者密码才能看';
+
     let item = document.getElementById(EXPORT_ITEM_ID);
     if (!item) {
         item = document.createElement('div');
         item.id = EXPORT_ITEM_ID;
         item.className = 'export_format list-group-item';
-        item.dataset.wbdExport = 'encrypt';
         popup.appendChild(item);
     }
-    // 加密卡只有「加密转发」这一条出口，标签跟着卡片状态走
-    const locked = !!lockedChar();
-    item.textContent = locked ? '🔒 加密转发（沿用原作者密码）' : '🔒 加密导出 PNG';
     item.dataset.wbdExport = locked ? 'resend' : 'encrypt';
+    item.textContent = locked ? '🔒 加密转发（沿用原作者密码）' : '🔒 加密导出 PNG（高强度）';
+    item.title = '没密码就打不开：第一次点开这张卡必须输作者密码才能聊天';
+
+    // 已经是遮罩卡：只留「遮罩转发」，不再提供加密转发
+    const cur = activeChar();
+    maskItem.style.display = locked && !isMaskCard(cur) ? 'none' : '';
+    item.style.display = locked && isMaskCard(cur) ? 'none' : '';
 }
 
 function bindExportClick() {
@@ -870,6 +1251,16 @@ function bindExportClick() {
         (e) => {
             const item = e.target.closest('.export_format');
             if (!item) return;
+
+            if (item.dataset.wbdExport === 'mask-export' || item.dataset.wbdExport === 'mask-resend') {
+                e.preventDefault();
+                e.stopPropagation();
+                const popup = document.getElementById('export_format_popup');
+                if (popup) popup.style.display = 'none';
+                if (lockedChar()) exportResendMask();
+                else exportMaskedPng();
+                return;
+            }
 
             if (item.dataset.wbdExport === 'encrypt' || item.dataset.wbdExport === 'resend') {
                 e.preventDefault();
@@ -903,18 +1294,21 @@ function boot() {
     bindEditorGuards();
     bindCardListGuard();
     bindExportClick();
+    bindMaskLayer();
 
     const watch = () => {
         bindExportMenu();
+        applyMasks();
         if (!isLockedNow()) {
             const block = document.getElementById('rm_ch_create_block');
             if (block) block.classList.remove('wbd-locked');
         }
     };
     watch();
-    setInterval(watch, 1000);
+    setInterval(watch, 900);
 
     eventSource.on(event_types.CHARACTER_PAGE_LOADED, () => setTimeout(watch, 60));
+    eventSource.on(event_types.CHARACTER_EDITOR_OPENED, () => setTimeout(applyMasks, 80));
 
     console.log('[wbd-character-lock] ready');
 }

@@ -498,3 +498,107 @@ export function makeStubFromLock(name, lock) {
         },
     };
 }
+
+/* ================================================================== */
+/* 遮罩卡（v1.4.0）                                                    */
+/*   明文放进自定义 chunk，装插件的人导入/聊天全程免密；              */
+/*   界面上的创作字段用磨砂罩挡住，点罩子输作者密码才揭开。            */
+/* ================================================================== */
+
+export const MASK_CHUNK = 'wbd_plain';
+export const MASK_MODE = 'mask';
+export const MASK_IV = 'wbd-mask-iv';
+
+function maskKey(lock) {
+    return sha256Bytes(utf8(`${MASK_IV}|${String(lock.id || '')}|1`));
+}
+
+/** 造遮罩锁：密码只用来校验「能不能揭开界面罩子」，不参与解密 */
+export function makeMaskLock(password) {
+    const salt = rnd(16);
+    const ph = pbkdf2(String(password || ''), salt, ITERATIONS, 32);
+    let id = '';
+    for (const b of rnd(12)) id += b.toString(36).padStart(2, '0');
+    return {
+        v: 1,
+        mode: MASK_MODE,
+        kdf: 'pbkdf2-sha256',
+        it: ITERATIONS,
+        salt: b64(salt),
+        ph: b64(ph),
+        id: id.slice(0, 20),
+    };
+}
+
+export function verifyMaskPassword(lock, password) {
+    try {
+        const salt = unb64(lock.salt);
+        const calc = pbkdf2(String(password || ''), salt, Number(lock.it) || ITERATIONS, 32);
+        return ctEq(calc, unb64(lock.ph));
+    } catch {
+        return false;
+    }
+}
+
+/** 明文 → 混淆后的 base64（只是不让 strings 直接读出来，不是真加密） */
+export function maskPayload(plainText, lock) {
+    const msg = utf8(plainText);
+    const ks = keystream(maskKey(lock), utf8(MASK_IV), msg.length);
+    const ct = new Uint8Array(msg.length);
+    for (let i = 0; i < msg.length; i++) ct[i] = msg[i] ^ ks[i];
+    return b64(ct);
+}
+
+export function unmaskPayload(payload, lock) {
+    try {
+        const ct = unb64(payload);
+        const ks = keystream(maskKey(lock), utf8(MASK_IV), ct.length);
+        const msg = new Uint8Array(ct.length);
+        for (let i = 0; i < ct.length; i++) msg[i] = ct[i] ^ ks[i];
+        return utf8dec(msg);
+    } catch {
+        return null;
+    }
+}
+
+/** 没装插件的人看到的那张壳卡（描述里写的是"装插件"提示） */
+export function makeMaskStub(plainText, lock) {
+    const stub = makeStubCard(plainText, lock);
+    stub.data.creator_notes = `🔒 该角色卡由 wbd-character-lock 遮罩保护。安装插件：${REPO_URL}`;
+    return stub;
+}
+
+/** 从 PNG 里读遮罩卡的明文 + 锁（读不到返回 null） */
+export function readMaskCard(chunks) {
+    const payload = readCardText(chunks, MASK_CHUNK);
+    if (!payload) return null;
+    const text = readCardText(chunks, 'ccv3') || readCardText(chunks, 'chara');
+    if (!text) return null;
+    let card;
+    try {
+        card = JSON.parse(text);
+    } catch {
+        return null;
+    }
+    const lock = lockOf(card);
+    if (!lock || lock.mode !== MASK_MODE || !lock.id) return null;
+    const plainText = unmaskPayload(payload, lock);
+    if (!plainText) return null;
+    try {
+        JSON.parse(plainText);
+    } catch {
+        return null;
+    }
+    return { plainText, lock };
+}
+
+/** 把某个 tEXt chunk 删掉（导入后别在卡里留明文副本） */
+export function removeCardText(chunks, keyword) {
+    for (let i = chunks.length - 1; i >= 0; i--) {
+        const c = chunks[i];
+        if (c.type !== 'tEXt') continue;
+        const { keyword: k } = readTextData(c.data);
+        if (String(k).toLowerCase() === keyword) chunks.splice(i, 1);
+    }
+}
+
