@@ -1,12 +1,12 @@
 {
-    "display_name": "WBD 角色卡加密锁",
+    "display_name": "WBD 角色卡加密插件",
     "loading_order": 120,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "willbedark",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "homePage": "https://github.com/willbedark/wbd-character-lock",
     "description": "给角色卡加锁：遮罩卡导入零密码、聊天零密码，一进角色详情/编辑，所有设定字段被磨砂罩盖住，输作者密码才揭开；另有高强度加密卡（第一次点开要密码）。加密卡一律不许裸导出。"
 }

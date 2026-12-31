@@ -1286,6 +1286,76 @@ function bindExportClick() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 扩展面板里的那条「WBD 角色卡加密插件」                                 */
+/* ------------------------------------------------------------------ */
+
+const EXT_NAME = 'WBD 角色卡加密插件';
+const EXT_VERSION = '1.4.1';
+
+function updateSettingsState() {
+    const el = document.getElementById('wbd-lock-state');
+    if (!el) return;
+    const ch = activeChar();
+    if (!ch) {
+        el.textContent = '未选中角色';
+        el.className = 'wbd-lock-state';
+        return;
+    }
+    const lock = lockOf(ch);
+    if (!lock) {
+        el.textContent = '普通卡（没加密）';
+        el.className = 'wbd-lock-state plain';
+        return;
+    }
+    if (lock.mode === MASK_MODE) {
+        const revealed = maskRevealed.has(ch.avatar);
+        el.textContent = revealed ? '遮罩卡 · 本页已揭开' : '遮罩卡 · 已上罩';
+        el.className = `wbd-lock-state masked${revealed ? ' revealed' : ''}`;
+        return;
+    }
+    const opened = unlocked.has(ch.avatar);
+    el.textContent = lock.stub ? '加密卡 · 待解锁' : (opened ? '加密卡 · 本页已解锁' : '加密卡 · 已上锁');
+    el.className = 'wbd-lock-state locked';
+}
+
+function mountSettingsPanel() {
+    if (document.getElementById('wbd-lock-settings')) return;
+    const host = document.getElementById('extensions_settings');
+    if (!host) return;
+
+    const wrap = document.createElement('div');
+    wrap.id = 'wbd-lock-settings';
+    wrap.className = 'wbd-lock-settings';
+    wrap.innerHTML = `
+        <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b>${EXT_NAME}</b>
+                <span class="wbd-lock-ver">v${EXT_VERSION}</span>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content" style="display:none">
+                <div class="wbd-lock-row">
+                    <span class="wbd-lock-label">当前角色</span>
+                    <span class="wbd-lock-state" id="wbd-lock-state">未选中角色</span>
+                </div>
+                <div class="wbd-lock-tip">
+                    导入照常、聊天照常。进角色详情/编辑后，所有设定字段会被半透明磨砂罩盖住，
+                    点罩子输作者密码才揭开；刷新页面重新上锁。
+                </div>
+                <div class="wbd-lock-actions">
+                    <a class="menu_button wbd-lock-link" href="${REPO_URL}" target="_blank" rel="noopener">GitHub 说明</a>
+                    <div class="menu_button wbd-lock-refresh" id="wbd-lock-refresh">刷新状态</div>
+                </div>
+                <div class="wbd-lock-hint">v${EXT_VERSION} · willbedark</div>
+            </div>
+        </div>`;
+    host.appendChild(wrap);
+
+    wrap.querySelector('#wbd-lock-refresh')?.addEventListener('click', updateSettingsState);
+    updateSettingsState();
+}
+
+/* ------------------------------------------------------------------ */
 /* 启动                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -1295,6 +1365,15 @@ function boot() {
     bindCardListGuard();
     bindExportClick();
     bindMaskLayer();
+    mountSettingsPanel();
+    if (!document.getElementById('wbd-lock-settings')) {
+        let tries = 0;
+        const timer = setInterval(() => {
+            mountSettingsPanel();
+            if (document.getElementById('wbd-lock-settings') || ++tries > 20) clearInterval(timer);
+        }, 500);
+    }
+    setInterval(updateSettingsState, 1500);
 
     const watch = () => {
         bindExportMenu();
