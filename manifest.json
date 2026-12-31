@@ -1,0 +1,12 @@
+{
+    "display_name": "WBD 角色卡加密锁",
+    "loading_order": 120,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "willbedark",
+    "version": "1.0.0",
+    "homePage": "https://github.com/willbedark/wbd-character-lock",
+    "description": "给角色卡加密：加密导出后，别人必须安装本插件并输入密码才能拿到完整设定；日常聊天不需要密码，只有查看/编辑角色卡时才需要解锁。"
+}
