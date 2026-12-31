@@ -1286,42 +1286,109 @@ function bindExportClick() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 导出菜单改成「从按钮下沿向下弹出」                                     */
+/*   酒馆默认用 Popper 的 placement:'left'，工作台布局下按钮贴近左边缘，   */
+/*   菜单会被挤到屏幕外，所以这里接管定位。                              */
+/* ------------------------------------------------------------------ */
+
+function placeExportPopupDown() {
+    const btn = document.getElementById('export_button');
+    const pop = document.getElementById('export_format_popup');
+    if (!btn || !pop) return;
+    if (pop.style.display === 'none' || getComputedStyle(pop).display === 'none') return;
+    const b = btn.getBoundingClientRect();
+    if (!b.width && !b.height) return;
+
+    const w = pop.offsetWidth || 220;
+    const h = pop.offsetHeight || 0;
+    const pad = 8;
+    const x = Math.round(Math.min(Math.max(pad, b.right - w), Math.max(pad, window.innerWidth - w - pad)));
+    // 向下：贴着按钮下沿；实在放不下才往上收，保证不冲出屏幕
+    const y = Math.round(Math.min(b.bottom + pad, Math.max(pad, window.innerHeight - h - pad)));
+    const t = `translate(${x}px, ${y}px)`;
+
+    if (pop.style.position === 'fixed' && pop.style.transform === t) return;
+    pop.style.position = 'fixed';
+    pop.style.top = '0px';
+    pop.style.left = '0px';
+    pop.style.right = 'auto';
+    pop.style.bottom = 'auto';
+    pop.style.margin = '0px';
+    pop.style.transform = t;
+}
+
+function bindExportPopupPlacement() {
+    let queued = false;
+    const run = () => {
+        queued = false;
+        try {
+            placeExportPopupDown();
+        } catch {
+            /* ignore */
+        }
+    };
+    const kick = () => {
+        if (queued) return;
+        queued = true;
+        requestAnimationFrame(run);
+        setTimeout(run, 80);
+        setTimeout(run, 260);
+    };
+
+    document.addEventListener(
+        'click',
+        (e) => {
+            if (e.target.closest('#export_button')) kick();
+        },
+        true,
+    );
+
+    const pop = document.getElementById('export_format_popup');
+    if (pop) {
+        // 酒馆每次开合都会改 style，跟着重新摆一次；摆好了就不再写，避免自激
+        if (window.MutationObserver) {
+            new MutationObserver((recs) => {
+                for (const r of recs) {
+                    if (r.attributeName === 'style') {
+                        kick();
+                        return;
+                    }
+                }
+            }).observe(pop, { attributes: true, attributeFilter: ['style'] });
+        }
+        pop.addEventListener('mouseenter', run);
+    }
+
+    window.addEventListener('resize', kick);
+}
+
+/* ------------------------------------------------------------------ */
 /* 扩展面板里的那条「WBD 角色卡加密插件」                                 */
 /* ------------------------------------------------------------------ */
 
 const EXT_NAME = 'WBD 角色卡加密插件';
-const EXT_VERSION = '1.4.1';
+const EXT_VERSION = '1.4.2';
 
-function updateSettingsState() {
-    const el = document.getElementById('wbd-lock-state');
-    if (!el) return;
-    const ch = activeChar();
-    if (!ch) {
-        el.textContent = '未选中角色';
-        el.className = 'wbd-lock-state';
+/** 让这条横条紧贴在「WBD 工作台」那条后面（工作台可能比我们晚挂载，所以反复摆位） */
+function placeSettingsPanel() {
+    const wrap = document.getElementById('wbd-lock-settings');
+    if (!wrap) return;
+    const wb = document.getElementById('mufy-settings-block');
+    if (wb && wb.parentElement) {
+        if (wb.nextElementSibling !== wrap) wb.insertAdjacentElement('afterend', wrap);
         return;
     }
-    const lock = lockOf(ch);
-    if (!lock) {
-        el.textContent = '普通卡（没加密）';
-        el.className = 'wbd-lock-state plain';
-        return;
-    }
-    if (lock.mode === MASK_MODE) {
-        const revealed = maskRevealed.has(ch.avatar);
-        el.textContent = revealed ? '遮罩卡 · 本页已揭开' : '遮罩卡 · 已上罩';
-        el.className = `wbd-lock-state masked${revealed ? ' revealed' : ''}`;
-        return;
-    }
-    const opened = unlocked.has(ch.avatar);
-    el.textContent = lock.stub ? '加密卡 · 待解锁' : (opened ? '加密卡 · 本页已解锁' : '加密卡 · 已上锁');
-    el.className = 'wbd-lock-state locked';
+    // 工作台还没挂：先待在扩展列表最下面，等它出现再挪过去
+    const host = document.getElementById('extensions_settings');
+    if (host && wrap.parentElement !== host) host.appendChild(wrap);
 }
 
 function mountSettingsPanel() {
-    if (document.getElementById('wbd-lock-settings')) return;
-    const host = document.getElementById('extensions_settings');
-    if (!host) return;
+    if (document.getElementById('wbd-lock-settings')) {
+        placeSettingsPanel();
+        return;
+    }
+    if (!document.getElementById('extensions_settings')) return;
 
     const wrap = document.createElement('div');
     wrap.id = 'wbd-lock-settings';
@@ -1334,25 +1401,19 @@ function mountSettingsPanel() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content" style="display:none">
-                <div class="wbd-lock-row">
-                    <span class="wbd-lock-label">当前角色</span>
-                    <span class="wbd-lock-state" id="wbd-lock-state">未选中角色</span>
+                <div class="wbd-lock-intro">
+                    给角色卡上一把锁，两种锁随你挑：
                 </div>
-                <div class="wbd-lock-tip">
-                    导入照常、聊天照常。进角色详情/编辑后，所有设定字段会被半透明磨砂罩盖住，
-                    点罩子输作者密码才揭开；刷新页面重新上锁。
-                </div>
-                <div class="wbd-lock-actions">
-                    <a class="menu_button wbd-lock-link" href="${REPO_URL}" target="_blank" rel="noopener">GitHub 说明</a>
-                    <div class="menu_button wbd-lock-refresh" id="wbd-lock-refresh">刷新状态</div>
-                </div>
+                <ul class="wbd-lock-list">
+                    <li><b>遮罩卡</b>：导入、聊天都不用密码，一切照常玩；只要进角色详情 / 编辑，所有设定字段就被一层半透明磨砂罩盖住，正中写着「已加密，无法查看详情」，输对作者密码才能在本页揭开，刷新重新上锁。</li>
+                    <li><b>加密卡</b>：高强度加密，卡里没有明文；第一次点开要输一次作者密码，之后聊天免密。</li>
+                    <li>两种卡都<b>不允许裸导出</b>，玩家只能按原作者的密码继续转发，传不出裸设定。</li>
+                </ul>
                 <div class="wbd-lock-hint">v${EXT_VERSION} · willbedark</div>
             </div>
         </div>`;
-    host.appendChild(wrap);
-
-    wrap.querySelector('#wbd-lock-refresh')?.addEventListener('click', updateSettingsState);
-    updateSettingsState();
+    document.getElementById('extensions_settings').appendChild(wrap);
+    placeSettingsPanel();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1364,6 +1425,7 @@ function boot() {
     bindEditorGuards();
     bindCardListGuard();
     bindExportClick();
+    bindExportPopupPlacement();
     bindMaskLayer();
     mountSettingsPanel();
     if (!document.getElementById('wbd-lock-settings')) {
@@ -1373,7 +1435,12 @@ function boot() {
             if (document.getElementById('wbd-lock-settings') || ++tries > 20) clearInterval(timer);
         }, 500);
     }
-    setInterval(updateSettingsState, 1500);
+    // 工作台可能几秒后才往列表里塞自己那条，这里跟着把它俩粘在一起
+    let placeTries = 0;
+    const placeTimer = setInterval(() => {
+        placeSettingsPanel();
+        if (document.getElementById('mufy-settings-block') || ++placeTries > 40) clearInterval(placeTimer);
+    }, 500);
 
     const watch = () => {
         bindExportMenu();

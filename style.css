@@ -278,6 +278,7 @@
     pointer-events: none;
 }
 
+
 /* ------------------------------------------------------------------ */
 /* 扩展面板里的那条「WBD 角色卡加密插件」                                 */
 /* ------------------------------------------------------------------ */
@@ -295,77 +296,37 @@
 
 .wbd-lock-ver {
     font-size: 11px;
-    opacity: 0.55;
+    opacity: 0.52;
     letter-spacing: 0.04em;
     margin-right: auto;
 }
 
-.wbd-lock-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 8px 0 10px;
-    font-size: 13px;
-}
-
-.wbd-lock-label {
-    opacity: 0.6;
-    flex: 0 0 auto;
-}
-
-.wbd-lock-state {
-    padding: 2px 10px;
-    border-radius: 999px;
+.wbd-lock-intro {
     font-size: 12px;
-    letter-spacing: 0.03em;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.05);
-    color: inherit;
+    opacity: 0.68;
+    margin: 6px 0 6px;
 }
 
-.wbd-lock-state.plain {
-    border-color: rgba(255, 255, 255, 0.16);
-    background: rgba(255, 255, 255, 0.06);
-}
-
-.wbd-lock-state.locked,
-.wbd-lock-state.masked {
-    border-color: rgba(255, 255, 255, 0.28);
-    background: rgba(255, 255, 255, 0.12);
-    box-shadow: 0 0 12px rgba(255, 255, 255, 0.10) inset;
-}
-
-.wbd-lock-state.masked.revealed {
-    border-color: rgba(255, 255, 255, 0.20);
-    background: rgba(255, 255, 255, 0.05);
-    box-shadow: none;
-    opacity: 0.75;
-}
-
-.wbd-lock-tip {
+.wbd-lock-list {
+    margin: 0 0 8px;
+    padding-left: 18px;
     font-size: 12px;
-    line-height: 1.6;
-    opacity: 0.62;
-    margin: 0 0 10px;
+    line-height: 1.65;
+    opacity: 0.66;
 }
 
-.wbd-lock-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
+.wbd-lock-list li {
+    margin: 0 0 6px;
 }
 
-.wbd-lock-actions .wbd-lock-link,
-.wbd-lock-actions .wbd-lock-refresh {
-    font-size: 12px;
-    padding: 4px 12px;
-    text-decoration: none;
-    cursor: pointer;
+.wbd-lock-list li b {
+    opacity: 1;
+    font-weight: 600;
 }
 
 .wbd-lock-hint {
     font-size: 11px;
-    opacity: 0.35;
+    opacity: 0.34;
     letter-spacing: 0.03em;
+    margin-top: 2px;
 }
