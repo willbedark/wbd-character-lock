@@ -11,6 +11,8 @@ export const LOCK_KEY = '_wbd_lock';
 /** PBKDF2 迭代轮数。旧卡把轮数写在 lock.it 里，改大不影响已有加密卡 */
 export const ITERATIONS = 200000;
 export const CARD_MSG = `该卡已被加密，无法导入。请安装插件：${REPO_URL}\n安装后可正常使用角色卡，无法查看角色信息。`;
+/** 加密卡（已在本地解密过的）一律不准走酒馆原生导出 */
+export const EXPORT_BLOCKED_MSG = '此卡为加密卡，无法导出';
 
 /* ------------------------------------------------------------------ */
 /* 密码强度策略                                                          */
@@ -144,50 +146,62 @@ const K256 = new Uint32Array([
 
 const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
 
-export function sha256Bytes(msg) {
+const SHA_IV = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const W256 = new Uint32Array(64);
+
+/** 压缩一个 64 字节块，原地更新状态 h（Uint32Array(8)） */
+function compressBlock(h, dv, off) {
+    const w = W256;
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+        const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+        const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+        const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+        const ch = ((e & f) ^ (~e & g)) >>> 0;
+        const t1 = (hh + S1 + ch + K256[i] + w[i]) >>> 0;
+        const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+        const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+        const t2 = (S0 + maj) >>> 0;
+        hh = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+}
+
+/** 从中间状态继续吃 msg（前 prefixLen 字节视为已吃掉），返回 32 字节摘要 */
+function sha256Continue(state, msg, prefixLen) {
+    const h = Uint32Array.from(state);
     const len = msg.length;
     const total = (((len + 8) >> 6) + 1) * 64;
     const buf = new Uint8Array(total);
     buf.set(msg);
     buf[len] = 0x80;
     const dv = new DataView(buf.buffer);
-    const bitLen = len * 8;
+    const bitLen = (prefixLen + len) * 8;
     dv.setUint32(total - 4, bitLen >>> 0, false);
     dv.setUint32(total - 8, Math.floor(bitLen / 4294967296), false);
-
-    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-    const w = new Uint32Array(64);
-
-    for (let off = 0; off < total; off += 64) {
-        for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
-        for (let i = 16; i < 64; i++) {
-            const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
-            const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
-            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-        }
-        let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-        for (let i = 0; i < 64; i++) {
-            const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
-            const ch = ((e & f) ^ (~e & g)) >>> 0;
-            const t1 = (h + S1 + ch + K256[i] + w[i]) >>> 0;
-            const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
-            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
-            const t2 = (S0 + maj) >>> 0;
-            h = g; g = f; f = e; e = (d + t1) >>> 0;
-            d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-        }
-        h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-        h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
-    }
-
+    for (let off = 0; off < total; off += 64) compressBlock(h, dv, off);
     const out = new Uint8Array(32);
     const odv = new DataView(out.buffer);
-    [h0, h1, h2, h3, h4, h5, h6, h7].forEach((x, i) => odv.setUint32(i * 4, x, false));
+    for (let i = 0; i < 8; i++) odv.setUint32(i * 4, h[i], false);
     return out;
 }
 
-export function hmacSha256(key, msg) {
+export function sha256Bytes(msg) {
+    return sha256Continue(SHA_IV, msg, 0);
+}
+
+/* 预计算 HMAC 双垫的中间状态：PBKDF2 每轮省掉两次压缩 */
+function hmacPads(key) {
     let k = key;
     if (k.length > 64) k = sha256Bytes(k);
     const kp = new Uint8Array(64);
@@ -198,20 +212,33 @@ export function hmacSha256(key, msg) {
         ipad[i] = kp[i] ^ 0x36;
         opad[i] = kp[i] ^ 0x5c;
     }
-    const inner = sha256Bytes(concat(ipad, msg));
-    return sha256Bytes(concat(opad, inner));
+    const sIn = Uint32Array.from(SHA_IV);
+    const sOut = Uint32Array.from(SHA_IV);
+    compressBlock(sIn, new DataView(ipad.buffer), 0);
+    compressBlock(sOut, new DataView(opad.buffer), 0);
+    return { sIn, sOut };
+}
+
+function hmacWithPads(pads, msg) {
+    const inner = sha256Continue(pads.sIn, msg, 64);
+    return sha256Continue(pads.sOut, inner, 64);
+}
+
+export function hmacSha256(key, msg) {
+    return hmacWithPads(hmacPads(key), msg);
 }
 
 export function pbkdf2(password, salt, iterations, dkLen) {
     const pw = utf8(password);
+    const pads = hmacPads(pw);
     const blocks = Math.ceil(dkLen / 32);
     const out = new Uint8Array(blocks * 32);
     for (let i = 1; i <= blocks; i++) {
         const idx = new Uint8Array([(i >>> 24) & 255, (i >>> 16) & 255, (i >>> 8) & 255, i & 255]);
-        let u = hmacSha256(pw, concat(salt, idx));
+        let u = hmacWithPads(pads, concat(salt, idx));
         const t = u.slice();
         for (let j = 1; j < iterations; j++) {
-            u = hmacSha256(pw, u);
+            u = hmacWithPads(pads, u);
             for (let k = 0; k < 32; k++) t[k] ^= u[k];
         }
         out.set(t, (i - 1) * 32);
@@ -445,4 +472,27 @@ export function makeStubCard(originalText, lock) {
 /** 从壳卡里取回密文块（去掉 stub 标记，留给编辑锁用） */
 export function lockOnly(lock) {
     return { v: lock.v, kdf: lock.kdf, it: lock.it, salt: lock.salt, iv: lock.iv, ct: lock.ct, mac: lock.mac };
+}
+
+/** 用现成的密文块（不需要密码）重造壳卡，供玩家二次加密转发 */
+export function makeStubFromLock(name, lock) {
+    return {
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name: `🔒 ${name}`,
+            description: CARD_MSG,
+            personality: '',
+            scenario: '',
+            first_mes: CARD_MSG,
+            mes_example: '',
+            creator_notes: `🔒 该角色卡由 wbd-character-lock 加密。安装插件：${REPO_URL}`,
+            system_prompt: '',
+            post_history_instructions: '',
+            tags: ['encrypted'],
+            creator: 'willbedark',
+            character_version: '',
+            extensions: { [LOCK_KEY]: Object.assign({}, lockOnly(lock), { stub: true }) },
+        },
+    };
 }

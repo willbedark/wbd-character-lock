@@ -6,6 +6,7 @@
  *  - 无插件导入：只能得到一张「已被加密」的壳卡，拿不到任何设定。
  *  - 有插件导入：解密后完整导入，之后聊天不需要密码。
  *  - 编辑加锁：看/改设定要密码，解锁只在当前页面有效。
+ *  - 导出封锁：加密卡不允许再裸导出，唯一的出口是「加密转发」（密码沿用原作者的）。
  */
 
 import {
@@ -30,8 +31,10 @@ import {
     readCardText,
     setCardText,
     makeStubCard,
+    makeStubFromLock,
     lockOf,
     lockOnly,
+    EXPORT_BLOCKED_MSG,
 } from './core.js';
 
 /* ------------------------------------------------------------------ */
@@ -242,6 +245,19 @@ function openPasswordModal(opts) {
 /* 加密导出                                                             */
 /* ------------------------------------------------------------------ */
 
+function downloadPng(bytes, fileName) {
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+        URL.revokeObjectURL(url);
+        a.remove();
+    }, 4000);
+}
+
 async function exportEncryptedPng() {
     const ctx = window.SillyTavern.getContext();
     const ch = ctx.characters?.[ctx.characterId];
@@ -307,21 +323,81 @@ async function exportEncryptedPng() {
         const out = encodePng(chunks);
         const fileName = String(avatar).replace(/\.png$/i, '') + '_locked.png';
 
-        const url = URL.createObjectURL(new Blob([out], { type: 'image/png' }));
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => {
-            URL.revokeObjectURL(url);
-            a.remove();
-        }, 4000);
+        downloadPng(out, fileName);
 
         toast('success', `已加密导出：${fileName}`);
     } catch (err) {
         console.error('[wbd-lock] export failed', err);
         toast('error', `加密导出失败：${err?.message || err}`);
+    } finally {
+        hideBusy();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 加密卡二次转发：密码固定为原作者的，玩家没有输入权限                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 已经解密导入过的加密卡，永远不允许裸导出；唯一出口是「加密转发」。
+ *  - 本页用密码解锁过 → 用同一把密码把当前内容重新加密（玩家改过设定也能带上）
+ *  - 没解锁过 → 直接复用卡里原有的密文块，原样再发一次，密码仍是原作者的
+ */
+async function exportResend() {
+    const ch = activeChar();
+    if (!ch) {
+        toast('warning', '当前没有选中角色，先打开一个角色再导出');
+        return;
+    }
+    const lock = lockOf(ch);
+    if (!lock) {
+        toast('warning', '这张卡不是加密卡，直接走普通导出就行');
+        return;
+    }
+
+    try {
+        showBusy('正在打包加密卡…');
+        const resp = await fetch('/api/characters/export', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ format: 'png', avatar_url: ch.avatar }),
+        });
+        if (!resp.ok) {
+            toast('error', `导出失败：HTTP ${resp.status}`);
+            return;
+        }
+        const chunks = parsePng(new Uint8Array(await resp.arrayBuffer()));
+        if (!chunks) {
+            toast('error', '导出失败：返回的不是有效 PNG');
+            return;
+        }
+
+        const pwd = pwdCache.get(ch.avatar);
+        let shareLock = lockOnly(lock);
+        if (pwd) {
+            const currentText = readCardText(chunks, 'chara');
+            if (currentText) {
+                hideBusy();
+                shareLock = await withBusy('正在用原作者密码重新加密…', () => encryptText(currentText, pwd));
+            }
+        }
+
+        const stub = makeStubFromLock(String(ch.name).replace(/^🔒\s*/, ''), shareLock);
+        setCardText(chunks, 'chara', JSON.stringify(stub));
+        const v3 = JSON.parse(JSON.stringify(stub));
+        v3.spec = 'chara_card_v3';
+        v3.spec_version = '3.0';
+        setCardText(chunks, 'ccv3', JSON.stringify(v3));
+
+        const fileName = String(ch.avatar).replace(/\.png$/i, '') + '_locked.png';
+        downloadPng(encodePng(chunks), fileName);
+        toast(
+            'success',
+            pwd ? '已加密转发（沿用原作者密码，改过的设定一并带上）' : '已按原样加密转发（密码仍为原作者密码）',
+        );
+    } catch (err) {
+        console.error('[wbd-lock] resend failed', err);
+        toast('error', `加密转发失败：${err?.message || err}`);
     } finally {
         hideBusy();
     }
@@ -368,7 +444,9 @@ async function unlockImportFile(file) {
     });
     if (res === null || res === 'delete') return null;
 
+    const t0 = performance.now();
     const plain = await withBusy('正在解密角色卡…（密钥派生需要几秒）', () => decryptText(lock, res.password));
+    lastDecryptMs = Math.round(performance.now() - t0);
     if (plain === null) {
         toast('error', '密码错误，无法导入这张角色卡');
         return null;
@@ -397,6 +475,9 @@ async function unlockImportFile(file) {
 }
 
 let fetchPatched = false;
+/** 上一次导入各阶段耗时，用来判断慢在哪 */
+let lastDecryptMs = 0;
+
 function patchFetch() {
     if (fetchPatched) return;
     fetchPatched = true;
@@ -414,7 +495,21 @@ function patchFetch() {
                     }
                     if (mapped !== file) {
                         init.body.set('avatar', mapped, mapped.name);
+                        // 解密完成后就是纯上传，慢也是酒馆/磁盘的事，给用户一句话别以为卡死了
+                        showBusy('正在上传角色卡…（酒馆装在 U 盘/慢盘上时，这一步最久）');
+                        const tUp = performance.now();
+                        try {
+                            return await orig(input, init);
+                        } finally {
+                            hideBusy();
+                            window.__wbdLastImport = {
+                                decryptMs: lastDecryptMs,
+                                uploadMs: Math.round(performance.now() - tUp),
+                                at: Date.now(),
+                            };
+                        }
                     }
+                    window.__wbdLastImport = { decryptMs: lastDecryptMs, uploadMs: 0, at: Date.now() };
                 }
             }
         } catch (err) {
@@ -429,6 +524,8 @@ function patchFetch() {
 /* ------------------------------------------------------------------ */
 
 const unlocked = new Set();
+/** 本页解锁时用过的密码，二次加密转发时复用它（密码永远是原作者的） */
+const pwdCache = new Map();
 
 function activeChar() {
     const ctx = window.SillyTavern.getContext();
@@ -519,6 +616,7 @@ function guardEditorOpen(viaClick) {
                 return;
             }
             unlocked.add(ch.avatar);
+            pwdCache.set(ch.avatar, res.password);
             if (block) block.classList.remove('wbd-locked');
             const p = document.getElementById('wbd-lock-panel');
             if (p) p.remove();
@@ -561,6 +659,7 @@ function buildPanelInto(block, ch, lock) {
             return;
         }
         unlocked.add(ch.avatar);
+        pwdCache.set(ch.avatar, pwd);
         block.classList.remove('wbd-locked');
         panel.remove();
         toast('success', '已解锁编辑（本次页面有效）');
@@ -614,27 +713,56 @@ function bindEditorGuards() {
 
 const EXPORT_ITEM_ID = 'wbd-export-encrypted';
 
+/** 当前选中的是不是「加密卡」（解密导入过的、带编辑锁的那种） */
+function lockedChar() {
+    const ch = activeChar();
+    const lock = lockOf(ch);
+    if (!ch || !lock || lock.stub) return null;
+    return { ch, lock };
+}
+
 function bindExportMenu() {
     const popup = document.getElementById('export_format_popup');
-    if (!popup || document.getElementById(EXPORT_ITEM_ID)) return;
-    const item = document.createElement('div');
-    item.id = EXPORT_ITEM_ID;
-    item.className = 'export_format list-group-item';
-    item.dataset.wbdExport = 'encrypt';
-    item.textContent = '🔒 加密导出 PNG';
-    popup.appendChild(item);
+    if (!popup) return;
+    let item = document.getElementById(EXPORT_ITEM_ID);
+    if (!item) {
+        item = document.createElement('div');
+        item.id = EXPORT_ITEM_ID;
+        item.className = 'export_format list-group-item';
+        item.dataset.wbdExport = 'encrypt';
+        popup.appendChild(item);
+    }
+    // 加密卡只有「加密转发」这一条出口，标签跟着卡片状态走
+    const locked = !!lockedChar();
+    item.textContent = locked ? '🔒 加密转发（沿用原作者密码）' : '🔒 加密导出 PNG';
+    item.dataset.wbdExport = locked ? 'resend' : 'encrypt';
 }
 
 function bindExportClick() {
     document.addEventListener(
         'click',
         (e) => {
-            if (!e.target.closest('[data-wbd-export="encrypt"]')) return;
+            const item = e.target.closest('.export_format');
+            if (!item) return;
+
+            if (item.dataset.wbdExport === 'encrypt' || item.dataset.wbdExport === 'resend') {
+                e.preventDefault();
+                e.stopPropagation();
+                const popup = document.getElementById('export_format_popup');
+                if (popup) popup.style.display = 'none';
+                if (lockedChar()) exportResend();
+                else exportEncryptedPng();
+                return;
+            }
+
+            // 加密卡一律不准走酒馆原生的任何导出格式（PNG/JSON/…）
+            if (!lockedChar()) return;
             e.preventDefault();
+            e.stopImmediatePropagation();
             e.stopPropagation();
             const popup = document.getElementById('export_format_popup');
             if (popup) popup.style.display = 'none';
-            exportEncryptedPng();
+            toast('error', EXPORT_BLOCKED_MSG);
         },
         true,
     );
@@ -682,8 +810,11 @@ window.__wbdCharacterLock = {
     readCardText,
     setCardText,
     makeStubCard,
+    makeStubFromLock,
     exportEncryptedPng,
+    exportResend,
     unlockImportFile,
     REPO_URL,
     CARD_MSG,
+    EXPORT_BLOCKED_MSG,
 };
